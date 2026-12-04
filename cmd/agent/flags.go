@@ -14,6 +14,7 @@ var (
 	flagPollInterval   int
 	flagKey            string
 	flagRateLimit      int
+	flagCryptoKey      string
 )
 
 func parseFlags() error {
@@ -22,11 +23,14 @@ func parseFlags() error {
 	flag.IntVar(&flagPollInterval, "p", 2, "частота опроса метрик из пакета runtime, сек (минимум 1)")
 	flag.StringVar(&flagKey, "k", "", "ключ подписи передаваемых данных (пустой — не подписывать)")
 	flag.IntVar(&flagRateLimit, "l", 1, "количество одновременно исходящих запросов на сервер (минимум 1)")
+	flag.StringVar(&flagCryptoKey, "crypto-key", "",
+		"путь до PEM-файла с открытым ключом RSA сервера (пустой — не шифровать)")
 
 	flag.Parse()
 
 	envString("ADDRESS", &flagRunAddr)
 	envString("KEY", &flagKey)
+	envString("CRYPTO_KEY", &flagCryptoKey)
 
 	if err := errors.Join(
 		envInt("REPORT_INTERVAL", &flagReportInterval),

@@ -126,3 +126,46 @@ func TestParseFlagsAudit(t *testing.T) {
 		})
 	}
 }
+
+// Без параметров ключа нет, и сервер ничего не расшифровывает. Путь до ключа
+// задаётся флагом -crypto-key или переменной CRYPTO_KEY, и переменная важнее.
+func TestParseFlagsCryptoKey(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "по умолчанию не задан"},
+		{name: "флаг", args: []string{"-crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "флаг с двумя дефисами", args: []string{"--crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "переменная окружения", env: "env.pem", want: "env.pem"},
+		{
+			name: "переменная окружения важнее флага",
+			args: []string{"-crypto-key", "flag.pem"},
+			env:  "env.pem",
+			want: "env.pem",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args, flags := os.Args, flag.CommandLine
+			t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
+
+			os.Args = append([]string{"server"}, tt.args...)
+			flag.CommandLine = flag.NewFlagSet("server", flag.ContinueOnError)
+
+			t.Setenv("CRYPTO_KEY", tt.env)
+			if tt.env == "" {
+				if err := os.Unsetenv("CRYPTO_KEY"); err != nil {
+					t.Fatalf("failed to unset CRYPTO_KEY: %v", err)
+				}
+			}
+
+			if got := parseFlags().cryptoKey; got != tt.want {
+				t.Errorf("cryptoKey = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

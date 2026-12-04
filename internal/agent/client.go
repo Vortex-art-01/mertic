@@ -3,12 +3,14 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/gzippool"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/model"
@@ -16,22 +18,28 @@ import (
 )
 
 // Client отправляет метрики на сервер. Тело запроса он сжимает gzip, а если
-// задан ключ, передаёт в заголовке HashSHA256 подпись HMAC-SHA256 от несжатого
-// тела. Отправку, которая не дошла до сервера или получила в ответ 429 или 5xx,
-// клиент повторяет с паузами 1s, 3s, 5s.
+// задан открытый ключ сервера, шифрует сжатое тело и помечает запрос
+// заголовком [crypto.Header] (как именно шифруется тело, описано в пакете
+// crypto). Если задан ключ подписи, клиент передаёт в заголовке HashSHA256
+// подпись HMAC-SHA256 от исходного, несжатого тела. Отправку, которая не дошла
+// до сервера или получила в ответ 429 или 5xx, клиент повторяет с паузами 1s,
+// 3s, 5s.
 type Client struct {
 	baseURL    string
 	key        string
+	publicKey  *rsa.PublicKey
 	httpClient *http.Client
 	delays     []time.Duration
 }
 
 // NewClient возвращает клиент сервера по адресу baseURL со схемой, например
-// http://localhost:8080. Пустой key выключает подпись.
-func NewClient(baseURL, key string) *Client {
+// http://localhost:8080. Пустой key выключает подпись, а publicKey, равный nil,
+// — шифрование.
+func NewClient(baseURL, key string, publicKey *rsa.PublicKey) *Client {
 	return &Client{
 		baseURL:    baseURL,
 		key:        key,
+		publicKey:  publicKey,
 		httpClient: &http.Client{},
 		delays:     retry.DefaultDelays(),
 	}
@@ -81,13 +89,22 @@ func (c *Client) post(ctx context.Context, path string, body []byte) error {
 		sign = hash.Sign(body, c.key)
 	}
 
-	compressed, err := gzipped(body)
+	payload, err := gzipped(body)
 	if err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
 
+	// Шифруется уже сжатое тело: шифротекст неотличим от случайных байт и не
+	// сжимается. Шифруется оно один раз на все попытки: повтор того же
+	// шифротекста ничего нового не раскрывает.
+	if c.publicKey != nil {
+		if payload, err = crypto.Encrypt(c.publicKey, payload); err != nil {
+			return fmt.Errorf("encrypt: %w", err)
+		}
+	}
+
 	return retry.DoWith(ctx, c.delays, retriable, func() error {
-		return c.do(ctx, path, compressed, sign)
+		return c.do(ctx, path, payload, sign)
 	})
 }
 
@@ -100,6 +117,10 @@ func (c *Client) do(ctx context.Context, path string, body []byte, sign string) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+
+	if c.publicKey != nil {
+		req.Header.Set(crypto.Header, crypto.Scheme)
+	}
 
 	if sign != "" {
 		req.Header.Set(hash.Header, sign)

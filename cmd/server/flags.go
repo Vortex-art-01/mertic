@@ -18,6 +18,7 @@ type config struct {
 	auditFile     string
 	auditURL      string
 	pprofAddr     string
+	cryptoKey     string
 }
 
 func parseFlags() config {
@@ -31,6 +32,7 @@ func parseFlags() config {
 		auditFile     string
 		auditURL      string
 		pprofAddr     string
+		cryptoKey     string
 	)
 
 	flag.StringVar(&runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
@@ -43,6 +45,8 @@ func parseFlags() config {
 	flag.StringVar(&auditFile, "audit-file", "", "файл для логов аудита (пустой — в файл не писать)")
 	flag.StringVar(&auditURL, "audit-url", "", "полный URL для логов аудита (пустой — на сервер не отправлять)")
 	flag.StringVar(&pprofAddr, "pprof-addr", "", "адрес профилировщика net/http/pprof (пустой — выключен)")
+	flag.StringVar(&cryptoKey, "crypto-key", "",
+		"путь до PEM-файла с закрытым ключом RSA для расшифровки запросов (пустой — зашифрованные запросы отклоняются)")
 
 	flag.Parse()
 
@@ -95,6 +99,10 @@ func parseFlags() config {
 		pprofAddr = env
 	}
 
+	if env, ok := os.LookupEnv("CRYPTO_KEY"); ok {
+		cryptoKey = env
+	}
+
 	if storeInterval < 0 {
 		storeInterval = 0
 	}
@@ -109,5 +117,6 @@ func parseFlags() config {
 		auditFile:     auditFile,
 		auditURL:      auditURL,
 		pprofAddr:     pprofAddr,
+		cryptoKey:     cryptoKey,
 	}
 }

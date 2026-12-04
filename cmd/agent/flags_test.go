@@ -1,6 +1,8 @@
 package main
 
 import (
+	"flag"
+	"os"
 	"strings"
 	"testing"
 )
@@ -85,4 +87,53 @@ func TestEnvHelpers(t *testing.T) {
 			t.Errorf("после ошибки значение стало %d, должно остаться 5", got)
 		}
 	})
+}
+
+// Путь до открытого ключа задаётся флагом -crypto-key или переменной
+// CRYPTO_KEY, и переменная важнее. Без него агент не шифрует.
+func TestParseFlagsCryptoKey(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "по умолчанию не задан"},
+		{name: "флаг", args: []string{"-crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "флаг с двумя дефисами", args: []string{"--crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "переменная окружения", env: "env.pem", want: "env.pem"},
+		{
+			name: "переменная окружения важнее флага",
+			args: []string{"-crypto-key", "flag.pem"},
+			env:  "env.pem",
+			want: "env.pem",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// parseFlags регистрирует флаги в общем наборе, а повторная
+			// регистрация — это паника, поэтому у каждого случая он свой.
+			args, flags := os.Args, flag.CommandLine
+			t.Cleanup(func() { os.Args, flag.CommandLine = args, flags })
+
+			os.Args = append([]string{"agent"}, tt.args...)
+			flag.CommandLine = flag.NewFlagSet("agent", flag.ContinueOnError)
+
+			t.Setenv("CRYPTO_KEY", tt.env)
+			if tt.env == "" {
+				if err := os.Unsetenv("CRYPTO_KEY"); err != nil {
+					t.Fatalf("failed to unset CRYPTO_KEY: %v", err)
+				}
+			}
+
+			if err := parseFlags(); err != nil {
+				t.Fatalf("parseFlags() error = %v", err)
+			}
+
+			if flagCryptoKey != tt.want {
+				t.Errorf("flagCryptoKey = %q, want %q", flagCryptoKey, tt.want)
+			}
+		})
+	}
 }

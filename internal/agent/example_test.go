@@ -43,7 +43,7 @@ func ExampleClient_SendBatch() {
 
 	alloc, pollCount := 1024.0, int64(5)
 
-	client := agent.NewClient(srv.URL, key)
+	client := agent.NewClient(srv.URL, key, nil)
 
 	err := client.SendBatch(context.Background(), []model.Metrics{
 		{ID: "Alloc", MType: model.Gauge, Value: &alloc},

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
 	"github.com/Vortex-art-01/mertic/internal/buildinfo"
+	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/database"
 	"github.com/Vortex-art-01/mertic/internal/dump"
 	"github.com/Vortex-art-01/mertic/internal/handler/counter"
@@ -36,9 +38,10 @@ import (
 const (
 	shutdownTimeout = 5 * time.Second
 
-	// maxRequestBody — предел тела запроса после распаковки. Пакет агента из
-	// нескольких десятков метрик занимает единицы килобайт, так что мегабайта
-	// хватает с большим запасом, а занять всю память сервера один запрос не сможет.
+	// maxRequestBody — предел тела запроса: и того, что пришло по сети, и
+	// распакованного. Пакет агента из нескольких десятков метрик занимает
+	// единицы килобайт, так что мегабайта хватает с большим запасом, а занять
+	// всю память сервера один запрос не сможет.
 	maxRequestBody = 1 << 20
 )
 
@@ -67,6 +70,18 @@ func main() {
 func run(ctx context.Context, cfg config, l *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Ключ читается первым: с негодным ключом сервер всё равно не запустится,
+	// так что ни файлы аудита, ни база ему не нужны.
+	var privateKey *rsa.PrivateKey
+	if cfg.cryptoKey != "" {
+		key, err := crypto.LoadPrivateKey(cfg.cryptoKey)
+		if err != nil {
+			return err
+		}
+
+		privateKey = key
+	}
 
 	auditor := audit.NewSubject(l)
 	defer auditor.Close()
@@ -109,11 +124,12 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 	}
 
 	srv := &http.Server{Addr: cfg.runAddr, Handler: newRouter(routerDeps{
-		storage: storage,
-		pinger:  pinger,
-		auditor: auditor,
-		key:     cfg.key,
-		log:     l,
+		storage:    storage,
+		pinger:     pinger,
+		auditor:    auditor,
+		key:        cfg.key,
+		privateKey: privateKey,
+		log:        l,
 	})}
 
 	shutdownDone := make(chan struct{})
@@ -137,6 +153,7 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 		slog.Duration("store interval", cfg.storeInterval),
 		slog.Bool("restore", cfg.restore),
 		slog.Bool("signed", cfg.key != ""),
+		slog.String("crypto key", cfg.cryptoKey),
 		slog.String("audit file", cfg.auditFile),
 		slog.Bool("audit url", cfg.auditURL != ""),
 		slog.String("pprof", cfg.pprofAddr))
@@ -194,20 +211,28 @@ func registerAuditObservers(subject *audit.Subject, cfg config) error {
 }
 
 type routerDeps struct {
-	storage metricsStorage
-	pinger  ping.Pinger
-	auditor *audit.Subject
-	key     string
-	log     *slog.Logger
+	storage    metricsStorage
+	pinger     ping.Pinger
+	auditor    *audit.Subject
+	key        string
+	privateKey *rsa.PrivateKey
+	log        *slog.Logger
 }
 
 func newRouter(deps routerDeps) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.WithLogging(deps.log))
+	// Агент сжимает пакет, а потом шифрует, поэтому сервер снимает слои в
+	// обратном порядке: сначала расшифровывает, затем распаковывает. Предел
+	// тела стоит дважды. Первый ограничивает тело в том виде, в каком оно
+	// пришло: WithDecrypt читает шифротекст в память целиком. Второй — уже
+	// распакованное тело, ведь мегабайт gzip распаковывается в гигабайт; он
+	// стоит перед подписью, потому что WithHash читает тело целиком ещё до
+	// хендлера.
+	r.Use(middleware.WithBodyLimit(maxRequestBody))
+	r.Use(middleware.WithDecrypt(deps.privateKey))
 	r.Use(middleware.WithGzip)
-	// Предел стоит после распаковки, чтобы ограничить то, что ляжет в память, и
-	// перед подписью: WithHash читает тело целиком ещё до хендлера.
 	r.Use(middleware.WithBodyLimit(maxRequestBody))
 	r.Use(middleware.WithHash(deps.key))
 
