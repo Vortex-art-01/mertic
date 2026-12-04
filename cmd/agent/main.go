@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"log"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Vortex-art-01/mertic/internal/agent"
 	"github.com/Vortex-art-01/mertic/internal/buildinfo"
+	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/logger"
 )
 
@@ -33,6 +35,17 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Без пути до ключа шифрование выключено: publicKey остаётся nil.
+	var publicKey *rsa.PublicKey
+	if flagCryptoKey != "" {
+		key, err := crypto.LoadPublicKey(flagCryptoKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+
+		publicKey = key
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -46,9 +59,10 @@ func main() {
 		slog.String("report_interval", reportInterval.String()),
 		slog.Int("rate_limit", flagRateLimit),
 		slog.Bool("signed", flagKey != ""),
+		slog.Bool("encrypted", publicKey != nil),
 	)
 
-	client := agent.NewClient("http://"+flagRunAddr, flagKey)
+	client := agent.NewClient("http://"+flagRunAddr, flagKey, publicKey)
 	a := agent.New(client, pollInterval, reportInterval, flagRateLimit, l)
 	a.Run(ctx)
 

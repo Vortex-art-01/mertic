@@ -99,7 +99,7 @@ func BenchmarkClientSendBatch(b *testing.B) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "secret")
+	client := NewClient(srv.URL, "secret", nil)
 
 	b.ReportAllocs()
 	for b.Loop() {
