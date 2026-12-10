@@ -7,13 +7,12 @@ import (
 	"log"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/Vortex-art-01/mertic/internal/agent"
 	"github.com/Vortex-art-01/mertic/internal/buildinfo"
 	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/logger"
+	"github.com/Vortex-art-01/mertic/internal/shutdown"
 )
 
 // Сведения о сборке подставляет линкер флагом -X, например
@@ -46,7 +45,7 @@ func main() {
 		publicKey = key
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdown.NotifyContext(context.Background())
 	defer stop()
 
 	l := logger.New(os.Stdout)

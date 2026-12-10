@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -33,9 +31,13 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/logger"
 	"github.com/Vortex-art-01/mertic/internal/middleware"
 	"github.com/Vortex-art-01/mertic/internal/repository"
+	"github.com/Vortex-art-01/mertic/internal/shutdown"
 )
 
 const (
+	// shutdownTimeout — сколько сервер при остановке ждёт начатые запросы.
+	// Запросу агента хватает миллисекунд, так что пять секунд — с запасом
+	// даже для медленной сети.
 	shutdownTimeout = 5 * time.Second
 
 	// maxRequestBody — предел тела запроса: и того, что пришло по сети, и
@@ -64,7 +66,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdown.NotifyContext(context.Background())
 	defer stop()
 
 	if err := run(ctx, cfg, logger.New(os.Stdout)); err != nil {
@@ -143,12 +145,9 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 
 		<-ctx.Done()
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
+		l.Info("shutting down server", slog.Any("reason", context.Cause(ctx)))
 
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			l.Error("failed to shut down server gracefully", slog.Any("error", err))
-		}
+		stopServer(srv, shutdownTimeout, l)
 	}()
 
 	l.Info("running server",
@@ -169,15 +168,40 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 
 	<-shutdownDone
 
+	// Запросов к этому моменту нет, так что в последний дамп попадает всё,
+	// что сервер успел принять. Очереди аудита разбираются уже после него,
+	// в отложенном auditor.Close.
 	if dumps != nil {
 		if err := dumps.Close(); err != nil {
-			return err
+			return fmt.Errorf("save metrics on shutdown: %w", err)
 		}
 	}
 
 	l.Info("server stopped")
 
 	return nil
+}
+
+// stopServer останавливает srv штатно: закрывает слушатель и ждёт, пока
+// закончатся начатые запросы, но не дольше timeout. Запросы, которые не успели,
+// обрываются вместе с соединениями. Иначе такой запрос мог бы ответить 200 уже
+// после записи последнего дампа, и принятые метрики пропали бы; оборванный же
+// запрос клиент считает неудавшимся.
+func stopServer(srv *http.Server, timeout time.Duration, l *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	err := srv.Shutdown(ctx)
+	if err == nil {
+		return
+	}
+
+	l.Error("failed to shut down server gracefully, dropping unfinished requests",
+		slog.Any("error", err))
+
+	if err = srv.Close(); err != nil {
+		l.Error("failed to close connections", slog.Any("error", err))
+	}
 }
 
 func storageKind(cfg config) string {
