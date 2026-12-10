@@ -59,10 +59,15 @@ func main() {
 	// запущена, даже если дальше старт сорвётся из-за конфигурации.
 	fmt.Println(buildinfo.Info{Version: buildVersion, Date: buildDate, Commit: buildCommit})
 
+	cfg, err := parseFlags()
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := run(ctx, parseFlags(), logger.New(os.Stdout)); err != nil {
+	if err := run(ctx, cfg, logger.New(os.Stdout)); err != nil {
 		log.Fatal(err)
 	}
 }

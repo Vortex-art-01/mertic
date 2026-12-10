@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/Vortex-art-01/mertic/internal/configfile"
 )
 
 type config struct {
@@ -21,102 +24,140 @@ type config struct {
 	cryptoKey     string
 }
 
-func parseFlags() config {
+// fileConfig — файл конфигурации сервера. Ключи повторяют имена переменных
+// окружения, только store_file — пара к FILE_STORAGE_PATH. Параметра, которого
+// в файле нет, поле не получает и остаётся nil.
+type fileConfig struct {
+	Address       *string              `json:"address"`
+	Restore       *bool                `json:"restore"`
+	StoreInterval *configfile.Duration `json:"store_interval"`
+	StoreFile     *string              `json:"store_file"`
+	DatabaseDSN   *string              `json:"database_dsn"`
+	Key           *string              `json:"key"`
+	AuditFile     *string              `json:"audit_file"`
+	AuditURL      *string              `json:"audit_url"`
+	PprofAddress  *string              `json:"pprof_address"`
+	CryptoKey     *string              `json:"crypto_key"`
+}
+
+// parseFlags собирает конфигурацию сервера. Источники по возрастанию
+// приоритета: значения по умолчанию, файл конфигурации, флаги, переменные
+// окружения.
+func parseFlags() (config, error) {
 	var (
-		runAddr       string
+		cfg           config
+		configPath    string
 		storeInterval int64
-		fileStorage   string
-		restore       bool
-		databaseDSN   string
-		key           string
-		auditFile     string
-		auditURL      string
-		pprofAddr     string
-		cryptoKey     string
 	)
 
-	flag.StringVar(&runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
+	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
+	flag.StringVar(&configPath, "config", "", "путь до файла конфигурации в формате JSON (то же, что -c)")
+	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
 	flag.Int64Var(&storeInterval, "i", 300, "интервал сохранения метрик на диск, сек (0 — писать синхронно)")
-	flag.StringVar(&fileStorage, "f", "/tmp/metrics-db.json", "путь до файла с сохранёнными метриками")
-	flag.BoolVar(&restore, "r", true, "загружать ранее сохранённые метрики при старте")
-	flag.StringVar(&databaseDSN, "d", "", "строка подключения к базе данных PostgreSQL")
-	flag.StringVar(&key, "k", "",
+	flag.StringVar(&cfg.fileStorage, "f", "/tmp/metrics-db.json", "путь до файла с сохранёнными метриками")
+	flag.BoolVar(&cfg.restore, "r", true, "загружать ранее сохранённые метрики при старте")
+	flag.StringVar(&cfg.databaseDSN, "d", "", "строка подключения к базе данных PostgreSQL")
+	flag.StringVar(&cfg.key, "k", "",
 		"ключ подписи данных (пустой — не подписывать; с ключом сервер проверяет только запросы с подписью)")
-	flag.StringVar(&auditFile, "audit-file", "", "файл для логов аудита (пустой — в файл не писать)")
-	flag.StringVar(&auditURL, "audit-url", "", "полный URL для логов аудита (пустой — на сервер не отправлять)")
-	flag.StringVar(&pprofAddr, "pprof-addr", "", "адрес профилировщика net/http/pprof (пустой — выключен)")
-	flag.StringVar(&cryptoKey, "crypto-key", "",
+	flag.StringVar(&cfg.auditFile, "audit-file", "", "файл для логов аудита (пустой — в файл не писать)")
+	flag.StringVar(&cfg.auditURL, "audit-url", "", "полный URL для логов аудита (пустой — на сервер не отправлять)")
+	flag.StringVar(&cfg.pprofAddr, "pprof-addr", "", "адрес профилировщика net/http/pprof (пустой — выключен)")
+	flag.StringVar(&cfg.cryptoKey, "crypto-key", "",
 		"путь до PEM-файла с закрытым ключом RSA для расшифровки запросов (пустой — зашифрованные запросы отклоняются)")
 
 	flag.Parse()
 
-	//if env := os.Getenv("ADDRESS"); env != "" {
-	if env, ok := os.LookupEnv("ADDRESS"); ok {
-		runAddr = env
-	}
+	cfg.storeInterval = time.Duration(storeInterval) * time.Second
 
-	if env, ok := os.LookupEnv("STORE_INTERVAL"); ok {
-		v, err := strconv.ParseInt(env, 10, 64)
+	// Как и для любого параметра, переменная окружения CONFIG важнее флага -c.
+	envString("CONFIG", &configPath)
 
+	if configPath != "" {
+		file, err := configfile.Load[fileConfig](configPath)
 		if err != nil {
-			panic(fmt.Sprintf("Parse error STORE_INTERVAL: %s", err))
+			return config{}, err
 		}
 
-		storeInterval = v
+		file.applyTo(&cfg, flag.CommandLine)
 	}
 
-	if env, ok := os.LookupEnv("FILE_STORAGE_PATH"); ok {
-		fileStorage = env
+	if err := applyEnv(&cfg); err != nil {
+		return config{}, err
 	}
 
-	if env, ok := os.LookupEnv("RESTORE"); ok {
-		v, err := strconv.ParseBool(env)
+	cfg.storeInterval = max(cfg.storeInterval, 0)
 
-		if err != nil {
-			panic(fmt.Sprintf("Parse error RESTORE: %s", err))
-		}
+	return cfg, nil
+}
 
-		restore = v
+// applyTo переносит в cfg параметры из файла, кроме тех, для которых в fs
+// задан флаг: флаг важнее файла.
+func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
+	configfile.Apply(fs, "a", &cfg.runAddr, f.Address)
+	configfile.Apply(fs, "r", &cfg.restore, f.Restore)
+	configfile.Apply(fs, "i", &cfg.storeInterval, (*time.Duration)(f.StoreInterval))
+	configfile.Apply(fs, "f", &cfg.fileStorage, f.StoreFile)
+	configfile.Apply(fs, "d", &cfg.databaseDSN, f.DatabaseDSN)
+	configfile.Apply(fs, "k", &cfg.key, f.Key)
+	configfile.Apply(fs, "audit-file", &cfg.auditFile, f.AuditFile)
+	configfile.Apply(fs, "audit-url", &cfg.auditURL, f.AuditURL)
+	configfile.Apply(fs, "pprof-addr", &cfg.pprofAddr, f.PprofAddress)
+	configfile.Apply(fs, "crypto-key", &cfg.cryptoKey, f.CryptoKey)
+}
+
+// applyEnv переносит в cfg заданные переменные окружения: они важнее и флагов,
+// и файла конфигурации. Заданная пустой переменная тоже считается заданной.
+func applyEnv(cfg *config) error {
+	envString("ADDRESS", &cfg.runAddr)
+	envString("FILE_STORAGE_PATH", &cfg.fileStorage)
+	envString("DATABASE_DSN", &cfg.databaseDSN)
+	envString("KEY", &cfg.key)
+	envString("AUDIT_FILE", &cfg.auditFile)
+	envString("AUDIT_URL", &cfg.auditURL)
+	envString("PPROF_ADDRESS", &cfg.pprofAddr)
+	envString("CRYPTO_KEY", &cfg.cryptoKey)
+
+	return errors.Join(
+		envSeconds("STORE_INTERVAL", &cfg.storeInterval),
+		envBool("RESTORE", &cfg.restore),
+	)
+}
+
+func envString(name string, dst *string) {
+	if v, ok := os.LookupEnv(name); ok {
+		*dst = v
+	}
+}
+
+// envSeconds читает из переменной name целое число секунд.
+func envSeconds(name string, dst *time.Duration) error {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
 	}
 
-	if env, ok := os.LookupEnv("DATABASE_DSN"); ok {
-		databaseDSN = env
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("некорректное значение %s: %w", name, err)
 	}
 
-	if env, ok := os.LookupEnv("KEY"); ok {
-		key = env
+	*dst = time.Duration(v) * time.Second
+
+	return nil
+}
+
+func envBool(name string, dst *bool) error {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
 	}
 
-	if env, ok := os.LookupEnv("AUDIT_FILE"); ok {
-		auditFile = env
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fmt.Errorf("некорректное значение %s: %w", name, err)
 	}
 
-	if env, ok := os.LookupEnv("AUDIT_URL"); ok {
-		auditURL = env
-	}
+	*dst = v
 
-	if env, ok := os.LookupEnv("PPROF_ADDRESS"); ok {
-		pprofAddr = env
-	}
-
-	if env, ok := os.LookupEnv("CRYPTO_KEY"); ok {
-		cryptoKey = env
-	}
-
-	if storeInterval < 0 {
-		storeInterval = 0
-	}
-
-	return config{
-		runAddr:       runAddr,
-		storeInterval: time.Duration(storeInterval) * time.Second,
-		fileStorage:   fileStorage,
-		restore:       restore,
-		databaseDSN:   databaseDSN,
-		key:           key,
-		auditFile:     auditFile,
-		auditURL:      auditURL,
-		pprofAddr:     pprofAddr,
-		cryptoKey:     cryptoKey,
-	}
+	return nil
 }
