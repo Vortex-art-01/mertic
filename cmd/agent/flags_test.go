@@ -1,40 +1,311 @@
 package main
 
 import (
+	"flag"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-// Опечатка в конфигурации должна останавливать агента на старте, а не
-// превращаться в молчаливое значение по умолчанию.
-func TestValidateFlags(t *testing.T) {
+// agentEnv — переменные окружения, которые читает агент. На время разбора
+// конфигурации в тесте они убираются, чтобы окружение, в котором запущены
+// тесты, не влияло на результат.
+var agentEnv = []string{
+	"CONFIG", "ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "CRYPTO_KEY",
+}
+
+// parseArgs разбирает конфигурацию так, будто агента запустили с аргументами
+// args и переменными окружения env.
+func parseArgs(t *testing.T, args []string, env map[string]string) (config, error) {
+	t.Helper()
+
+	// parseFlags регистрирует флаги в общем наборе, а повторная регистрация —
+	// это паника, поэтому у каждого разбора набор свой.
+	oldArgs, oldFlags := os.Args, flag.CommandLine
+	t.Cleanup(func() { os.Args, flag.CommandLine = oldArgs, oldFlags })
+
+	os.Args = append([]string{"agent"}, args...)
+	flag.CommandLine = flag.NewFlagSet("agent", flag.ContinueOnError)
+
+	// Setenv вернёт исходные значения после теста, а Unsetenv убирает то, что
+	// могло достаться из окружения самого теста.
+	for _, name := range agentEnv {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("failed to unset %s: %v", name, err)
+		}
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+
+	return parseFlags()
+}
+
+func mustParseArgs(t *testing.T, args []string, env map[string]string) config {
+	t.Helper()
+
+	cfg, err := parseArgs(t, args, env)
+	if err != nil {
+		t.Fatalf("parseFlags() error = %v", err)
+	}
+
+	return cfg
+}
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	return path
+}
+
+func TestParseFlagsDefaults(t *testing.T) {
+	want := config{
+		runAddr:        "localhost:8080",
+		pollInterval:   2 * time.Second,
+		reportInterval: 10 * time.Second,
+		rateLimit:      1,
+	}
+
+	if got := mustParseArgs(t, nil, nil); got != want {
+		t.Errorf("parseFlags() = %+v, want %+v", got, want)
+	}
+}
+
+// Любой параметр можно задать в файле конфигурации, и файл слабее и флагов,
+// и переменных окружения. У каждого параметра в трёх источниках разные
+// значения, так что по результату видно, откуда он взят.
+func TestParseFlagsConfigFile(t *testing.T) {
+	path := writeConfig(t, `{
+		"address": "file:8080",
+		"report_interval": "1m",
+		"poll_interval": "500ms",
+		"key": "file-key",
+		"rate_limit": 4,
+		"crypto_key": "file.pem"
+	}`)
+
+	// -r и -l совпадают со значениями по умолчанию: явно заданный флаг всё
+	// равно важнее файла.
+	flags := []string{
+		"-c", path,
+		"-a", "flag:8080",
+		"-r", "10",
+		"-p", "3",
+		"-k", "flag-key",
+		"-l", "1",
+		"-crypto-key", "flag.pem",
+	}
+
+	env := map[string]string{
+		"ADDRESS":         "env:8080",
+		"REPORT_INTERVAL": "20",
+		"POLL_INTERVAL":   "5",
+		"KEY":             "env-key",
+		"RATE_LIMIT":      "6",
+		"CRYPTO_KEY":      "env.pem",
+	}
+
+	fromEnv := config{
+		runAddr:        "env:8080",
+		reportInterval: 20 * time.Second,
+		pollInterval:   5 * time.Second,
+		key:            "env-key",
+		rateLimit:      6,
+		cryptoKey:      "env.pem",
+	}
+
 	tests := []struct {
-		name           string
-		reportInterval int
-		pollInterval   int
-		rateLimit      int
-		wantErr        string
+		name string
+		args []string
+		env  map[string]string
+		want config
 	}{
-		{"значения по умолчанию", 10, 2, 1, ""},
-		{"нулевая частота отправки", 0, 2, 1, "REPORT_INTERVAL"},
-		{"нулевая частота опроса", 10, 0, 1, "POLL_INTERVAL"},
-		{"нулевой лимит запросов", 10, 2, 0, "RATE_LIMIT"},
-		{"отрицательный лимит запросов", 10, 2, -1, "RATE_LIMIT"},
+		{
+			name: "файл важнее значений по умолчанию",
+			args: []string{"-c", path},
+			want: config{
+				runAddr:        "file:8080",
+				reportInterval: time.Minute,
+				pollInterval:   500 * time.Millisecond,
+				key:            "file-key",
+				rateLimit:      4,
+				cryptoKey:      "file.pem",
+			},
+		},
+		{
+			name: "флаги важнее файла",
+			args: flags,
+			want: config{
+				runAddr:        "flag:8080",
+				reportInterval: 10 * time.Second,
+				pollInterval:   3 * time.Second,
+				key:            "flag-key",
+				rateLimit:      1,
+				cryptoKey:      "flag.pem",
+			},
+		},
+		{
+			name: "переменные окружения важнее файла",
+			args: []string{"-c", path},
+			env:  env,
+			want: fromEnv,
+		},
+		{
+			name: "переменные окружения важнее флагов и файла",
+			args: flags,
+			env:  env,
+			want: fromEnv,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			flagReportInterval, flagPollInterval, flagRateLimit = tt.reportInterval, tt.pollInterval, tt.rateLimit
+			if got := mustParseArgs(t, tt.args, tt.env); got != tt.want {
+				t.Errorf("parseFlags() =\n%+v\nwant\n%+v", got, tt.want)
+			}
+		})
+	}
+}
 
-			err := validateFlags()
+// Файл меняет только те параметры, что в нём записаны.
+func TestParseFlagsPartialConfigFile(t *testing.T) {
+	path := writeConfig(t, `{"poll_interval": "1s"}`)
+
+	want := config{
+		runAddr:        "localhost:8080",
+		pollInterval:   time.Second,
+		reportInterval: 10 * time.Second,
+		rateLimit:      1,
+	}
+
+	if got := mustParseArgs(t, []string{"-c", path}, nil); got != want {
+		t.Errorf("parseFlags() = %+v, want %+v", got, want)
+	}
+}
+
+// Путь до файла задаётся флагом -c, его длинной формой -config или
+// переменной CONFIG, и переменная, как и для остальных параметров, важнее.
+func TestParseFlagsConfigPath(t *testing.T) {
+	flagFile := writeConfig(t, `{"address": "flag-file:8080"}`)
+	envFile := writeConfig(t, `{"address": "env-file:8080"}`)
+
+	tests := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want string
+	}{
+		{name: "без файла", want: "localhost:8080"},
+		{name: "-c", args: []string{"-c", flagFile}, want: "flag-file:8080"},
+		{name: "-config", args: []string{"-config", flagFile}, want: "flag-file:8080"},
+		{name: "--config=", args: []string{"--config=" + flagFile}, want: "flag-file:8080"},
+		{name: "CONFIG", env: map[string]string{"CONFIG": envFile}, want: "env-file:8080"},
+		{
+			name: "CONFIG важнее флага",
+			args: []string{"-c", flagFile},
+			env:  map[string]string{"CONFIG": envFile},
+			want: "env-file:8080",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mustParseArgs(t, tt.args, tt.env).runAddr; got != tt.want {
+				t.Errorf("runAddr = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Опечатка в конфигурации должна останавливать агента на старте, а не
+// превращаться в молчаливое значение по умолчанию — в каком бы источнике она
+// ни была.
+func TestParseFlagsErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		wantErr string
+	}{
+		{name: "нет файла", args: []string{"-c", filepath.Join(t.TempDir(), "missing.json")}, wantErr: "missing.json"},
+		{
+			name:    "опечатка в ключе",
+			args:    []string{"-c", writeConfig(t, `{"poll_intreval": "1s"}`)},
+			wantErr: `unknown field "poll_intreval"`,
+		},
+		{
+			name:    "период числом",
+			args:    []string{"-c", writeConfig(t, `{"report_interval": 10}`)},
+			wantErr: `duration must be a string such as "1s", got 10`,
+		},
+		{
+			name:    "нулевой период в файле",
+			args:    []string{"-c", writeConfig(t, `{"poll_interval": "0s"}`)},
+			wantErr: "poll_interval",
+		},
+		{
+			name:    "нулевой лимит в файле",
+			args:    []string{"-c", writeConfig(t, `{"rate_limit": 0}`)},
+			wantErr: "rate_limit",
+		},
+		{name: "нулевой период во флаге", args: []string{"-r", "0"}, wantErr: "REPORT_INTERVAL"},
+		{name: "период в переменной не число", env: map[string]string{"POLL_INTERVAL": "2s"}, wantErr: "POLL_INTERVAL"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := parseArgs(t, tt.args, tt.env)
+			if err == nil {
+				t.Fatalf("parseFlags() = %+v, ожидалась ошибка про %q", cfg, tt.wantErr)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("parseFlags() error = %q, в сообщении нет %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// Опечатка в конфигурации должна останавливать агента на старте, а не
+// превращаться в молчаливое значение по умолчанию.
+func TestConfigValidate(t *testing.T) {
+	tests := []struct {
+		name           string
+		reportInterval time.Duration
+		pollInterval   time.Duration
+		rateLimit      int
+		wantErr        string
+	}{
+		{"значения по умолчанию", 10 * time.Second, 2 * time.Second, 1, ""},
+		{"периоды меньше секунды", 500 * time.Millisecond, 100 * time.Millisecond, 1, ""},
+		{"нулевая частота отправки", 0, 2 * time.Second, 1, "REPORT_INTERVAL"},
+		{"отрицательная частота отправки", -time.Second, 2 * time.Second, 1, "report_interval"},
+		{"нулевая частота опроса", 10 * time.Second, 0, 1, "POLL_INTERVAL"},
+		{"нулевой лимит запросов", 10 * time.Second, 2 * time.Second, 0, "RATE_LIMIT"},
+		{"отрицательный лимит запросов", 10 * time.Second, 2 * time.Second, -1, "RATE_LIMIT"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config{reportInterval: tt.reportInterval, pollInterval: tt.pollInterval, rateLimit: tt.rateLimit}
+
+			err := cfg.validate()
 
 			switch {
 			case tt.wantErr == "" && err != nil:
-				t.Fatalf("validateFlags() = %v, ошибки быть не должно", err)
+				t.Fatalf("validate() = %v, ошибки быть не должно", err)
 			case tt.wantErr != "" && err == nil:
-				t.Fatalf("validateFlags() = nil, ожидалась ошибка про %s", tt.wantErr)
+				t.Fatalf("validate() = nil, ожидалась ошибка про %s", tt.wantErr)
 			case tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr):
-				t.Errorf("validateFlags() = %q, в сообщении нет %s", err, tt.wantErr)
+				t.Errorf("validate() = %q, в сообщении нет %s", err, tt.wantErr)
 			}
 		})
 	}
@@ -85,4 +356,68 @@ func TestEnvHelpers(t *testing.T) {
 			t.Errorf("после ошибки значение стало %d, должно остаться 5", got)
 		}
 	})
+
+	t.Run("секунды", func(t *testing.T) {
+		got := time.Minute
+
+		if err := envSeconds("TEST_POLL_INTERVAL", &got); err != nil || got != time.Minute {
+			t.Errorf("незаданная переменная: got = %v, err = %v", got, err)
+		}
+
+		t.Setenv("TEST_POLL_INTERVAL", "3")
+
+		if err := envSeconds("TEST_POLL_INTERVAL", &got); err != nil || got != 3*time.Second {
+			t.Errorf("envSeconds() = %v, err = %v, want 3s без ошибки", got, err)
+		}
+
+		// В переменной — целые секунды, как во флаге, а не длительность, как
+		// в файле.
+		t.Setenv("TEST_POLL_INTERVAL", "3s")
+
+		err := envSeconds("TEST_POLL_INTERVAL", &got)
+		if err == nil {
+			t.Fatal("envSeconds() = nil, ожидалась ошибка разбора")
+		}
+		if !strings.Contains(err.Error(), "TEST_POLL_INTERVAL") {
+			t.Errorf("envSeconds() = %q, в сообщении нет имени переменной", err)
+		}
+		if got != 3*time.Second {
+			t.Errorf("после ошибки значение стало %v, должно остаться 3s", got)
+		}
+	})
+}
+
+// Путь до открытого ключа задаётся флагом -crypto-key или переменной
+// CRYPTO_KEY, и переменная важнее. Без него агент не шифрует.
+func TestParseFlagsCryptoKey(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "по умолчанию не задан"},
+		{name: "флаг", args: []string{"-crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "флаг с двумя дефисами", args: []string{"--crypto-key", "flag.pem"}, want: "flag.pem"},
+		{name: "переменная окружения", env: "env.pem", want: "env.pem"},
+		{
+			name: "переменная окружения важнее флага",
+			args: []string{"-crypto-key", "flag.pem"},
+			env:  "env.pem",
+			want: "env.pem",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{}
+			if tt.env != "" {
+				env["CRYPTO_KEY"] = tt.env
+			}
+
+			if got := mustParseArgs(t, tt.args, env).cryptoKey; got != tt.want {
+				t.Errorf("cryptoKey = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }

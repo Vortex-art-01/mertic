@@ -2,16 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/Vortex-art-01/mertic/internal/agent"
 	"github.com/Vortex-art-01/mertic/internal/buildinfo"
+	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/logger"
 )
 
@@ -29,27 +30,37 @@ func main() {
 	// запущена, даже если дальше старт сорвётся из-за конфигурации.
 	fmt.Println(buildinfo.Info{Version: buildVersion, Date: buildDate, Commit: buildCommit})
 
-	if err := parseFlags(); err != nil {
+	cfg, err := parseFlags()
+	if err != nil {
 		log.Fatal(err)
+	}
+
+	// Без пути до ключа шифрование выключено: publicKey остаётся nil.
+	var publicKey *rsa.PublicKey
+	if cfg.cryptoKey != "" {
+		key, err := crypto.LoadPublicKey(cfg.cryptoKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+
+		publicKey = key
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	pollInterval := time.Duration(flagPollInterval) * time.Second
-	reportInterval := time.Duration(flagReportInterval) * time.Second
-
 	l := logger.New(os.Stdout)
 	l.Info("running agent",
-		slog.String("server_address", flagRunAddr),
-		slog.String("poll_interval", pollInterval.String()),
-		slog.String("report_interval", reportInterval.String()),
-		slog.Int("rate_limit", flagRateLimit),
-		slog.Bool("signed", flagKey != ""),
+		slog.String("server_address", cfg.runAddr),
+		slog.String("poll_interval", cfg.pollInterval.String()),
+		slog.String("report_interval", cfg.reportInterval.String()),
+		slog.Int("rate_limit", cfg.rateLimit),
+		slog.Bool("signed", cfg.key != ""),
+		slog.Bool("encrypted", publicKey != nil),
 	)
 
-	client := agent.NewClient("http://"+flagRunAddr, flagKey)
-	a := agent.New(client, pollInterval, reportInterval, flagRateLimit, l)
+	client := agent.NewClient("http://"+cfg.runAddr, cfg.key, publicKey)
+	a := agent.New(client, cfg.pollInterval, cfg.reportInterval, cfg.rateLimit, l)
 	a.Run(ctx)
 
 	l.Info("agent stopped")
