@@ -45,12 +45,13 @@ type Config struct {
 
 // Attach подключает к хранилищу metrics дамп с настройками cfg. Он возвращает
 // хранилище, с которым дальше работает сервер, и Closer, который при остановке
-// записывает последний дамп.
+// записывает последний дамп. Вызывать Close нужно, когда запросов к хранилищу
+// уже нет: всё, что запишут после, в дамп не попадёт.
 //
 // Если cfg.Path пустой, дамп выключен и Attach возвращает metrics как есть. Если
 // cfg.Interval больше нуля, дамп пишется в фоне с этим периодом, пока не отменён
-// ctx. Если он равен нулю, возвращённое хранилище записывает дамп после каждого
-// SaveGauge, AddCounter и SaveBatch.
+// ctx или не вызван Close. Если он равен нулю, возвращённое хранилище
+// записывает дамп после каждого SaveGauge, AddCounter и SaveBatch.
 //
 // С cfg.Restore метрики сначала загружаются из файла. Если файла нет, хранилище
 // остаётся пустым; если его не удалось прочитать или разобрать, ошибка уходит в
@@ -63,7 +64,7 @@ func Attach(ctx context.Context, metrics Metrics, cfg Config, l *slog.Logger) (M
 	f := newFile(ctx, cfg.Path, metrics, cfg.Restore, l)
 
 	if cfg.Interval > 0 {
-		go f.run(ctx, cfg.Interval)
+		f.start(ctx, cfg.Interval)
 		return metrics, f
 	}
 

@@ -6,37 +6,97 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
+
+	"github.com/Vortex-art-01/mertic/internal/configfile"
 )
 
-var (
-	flagRunAddr        string
-	flagReportInterval int
-	flagPollInterval   int
-	flagKey            string
-	flagRateLimit      int
-)
+type config struct {
+	runAddr        string
+	pollInterval   time.Duration
+	reportInterval time.Duration
+	key            string
+	rateLimit      int
+	cryptoKey      string
+}
 
-func parseFlags() error {
-	flag.StringVar(&flagRunAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
-	flag.IntVar(&flagReportInterval, "r", 10, "частота отправки метрик на сервер, сек (минимум 1)")
-	flag.IntVar(&flagPollInterval, "p", 2, "частота опроса метрик из пакета runtime, сек (минимум 1)")
-	flag.StringVar(&flagKey, "k", "", "ключ подписи передаваемых данных (пустой — не подписывать)")
-	flag.IntVar(&flagRateLimit, "l", 1, "количество одновременно исходящих запросов на сервер (минимум 1)")
+// fileConfig — файл конфигурации агента. Ключи повторяют имена переменных
+// окружения. Параметра, которого в файле нет, поле не получает и остаётся nil.
+type fileConfig struct {
+	Address        *string              `json:"address"`
+	ReportInterval *configfile.Duration `json:"report_interval"`
+	PollInterval   *configfile.Duration `json:"poll_interval"`
+	Key            *string              `json:"key"`
+	RateLimit      *int                 `json:"rate_limit"`
+	CryptoKey      *string              `json:"crypto_key"`
+}
+
+// parseFlags собирает конфигурацию агента. Источники по возрастанию
+// приоритета: значения по умолчанию, файл конфигурации, флаги, переменные
+// окружения.
+func parseFlags() (config, error) {
+	var (
+		cfg            config
+		configPath     string
+		reportInterval int
+		pollInterval   int
+	)
+
+	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
+	flag.StringVar(&configPath, "config", "", "путь до файла конфигурации в формате JSON (то же, что -c)")
+	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
+	flag.IntVar(&reportInterval, "r", 10, "частота отправки метрик на сервер, сек (минимум 1)")
+	flag.IntVar(&pollInterval, "p", 2, "частота опроса метрик из пакета runtime, сек (минимум 1)")
+	flag.StringVar(&cfg.key, "k", "", "ключ подписи передаваемых данных (пустой — не подписывать)")
+	flag.IntVar(&cfg.rateLimit, "l", 1, "количество одновременно исходящих запросов на сервер (минимум 1)")
+	flag.StringVar(&cfg.cryptoKey, "crypto-key", "",
+		"путь до PEM-файла с открытым ключом RSA сервера (пустой — не шифровать)")
 
 	flag.Parse()
 
-	envString("ADDRESS", &flagRunAddr)
-	envString("KEY", &flagKey)
+	cfg.reportInterval = time.Duration(reportInterval) * time.Second
+	cfg.pollInterval = time.Duration(pollInterval) * time.Second
 
-	if err := errors.Join(
-		envInt("REPORT_INTERVAL", &flagReportInterval),
-		envInt("POLL_INTERVAL", &flagPollInterval),
-		envInt("RATE_LIMIT", &flagRateLimit),
-	); err != nil {
-		return err
+	// Как и для любого параметра, переменная окружения CONFIG важнее флага -c.
+	envString("CONFIG", &configPath)
+
+	if configPath != "" {
+		file, err := configfile.Load[fileConfig](configPath)
+		if err != nil {
+			return config{}, err
+		}
+
+		file.applyTo(&cfg, flag.CommandLine)
 	}
 
-	return validateFlags()
+	envString("ADDRESS", &cfg.runAddr)
+	envString("KEY", &cfg.key)
+	envString("CRYPTO_KEY", &cfg.cryptoKey)
+
+	if err := errors.Join(
+		envSeconds("REPORT_INTERVAL", &cfg.reportInterval),
+		envSeconds("POLL_INTERVAL", &cfg.pollInterval),
+		envInt("RATE_LIMIT", &cfg.rateLimit),
+	); err != nil {
+		return config{}, err
+	}
+
+	if err := cfg.validate(); err != nil {
+		return config{}, err
+	}
+
+	return cfg, nil
+}
+
+// applyTo переносит в cfg параметры из файла, кроме тех, для которых в fs
+// задан флаг: флаг важнее файла.
+func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
+	configfile.Apply(fs, "a", &cfg.runAddr, f.Address)
+	configfile.Apply(fs, "r", &cfg.reportInterval, (*time.Duration)(f.ReportInterval))
+	configfile.Apply(fs, "p", &cfg.pollInterval, (*time.Duration)(f.PollInterval))
+	configfile.Apply(fs, "k", &cfg.key, f.Key)
+	configfile.Apply(fs, "l", &cfg.rateLimit, f.RateLimit)
+	configfile.Apply(fs, "crypto-key", &cfg.cryptoKey, f.CryptoKey)
 }
 
 func envString(name string, dst *string) {
@@ -61,23 +121,45 @@ func envInt(name string, dst *int) error {
 	return nil
 }
 
-func validateFlags() error {
-	if flagReportInterval < 1 {
-		return fmt.Errorf(
-			"частота отправки метрик (-r / REPORT_INTERVAL) должна быть не меньше 1 секунды, получено %d",
-			flagReportInterval)
+// envSeconds читает из переменной name целое число секунд.
+func envSeconds(name string, dst *time.Duration) error {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
 	}
 
-	if flagPollInterval < 1 {
-		return fmt.Errorf(
-			"частота опроса метрик (-p / POLL_INTERVAL) должна быть не меньше 1 секунды, получено %d",
-			flagPollInterval)
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return fmt.Errorf("некорректное значение %s: %w", name, err)
 	}
 
-	if flagRateLimit < 1 {
+	*dst = time.Duration(v) * time.Second
+
+	return nil
+}
+
+// validate останавливает агента на старте, если с такой конфигурацией он
+// работать не сможет: тикер с неположительным периодом паникует, а без
+// воркеров отправлять пакеты некому. Флаги и переменные окружения задают
+// периоды целыми секундами, так что для них это значит «не меньше секунды»;
+// в файле можно указать и меньше, например "500ms".
+func (c config) validate() error {
+	if c.reportInterval <= 0 {
 		return fmt.Errorf(
-			"количество одновременных запросов (-l / RATE_LIMIT) должно быть не меньше 1, получено %d",
-			flagRateLimit)
+			"частота отправки метрик (-r / REPORT_INTERVAL / report_interval) должна быть больше нуля, получено %s",
+			c.reportInterval)
+	}
+
+	if c.pollInterval <= 0 {
+		return fmt.Errorf(
+			"частота опроса метрик (-p / POLL_INTERVAL / poll_interval) должна быть больше нуля, получено %s",
+			c.pollInterval)
+	}
+
+	if c.rateLimit < 1 {
+		return fmt.Errorf(
+			"количество одновременных запросов (-l / RATE_LIMIT / rate_limit) должно быть не меньше 1, получено %d",
+			c.rateLimit)
 	}
 
 	return nil

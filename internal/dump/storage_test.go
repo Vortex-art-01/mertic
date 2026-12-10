@@ -100,6 +100,49 @@ func TestAttachCloseWritesFinalDump(t *testing.T) {
 	}
 }
 
+// Close останавливает фоновую запись, даже если контекст ещё жив: после
+// последнего дампа файл никто не трогает, и временных файлов рядом нет.
+func TestAttachCloseStopsBackgroundSaving(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics-db.json")
+
+	repo := repository.NewMemStorage()
+	storage, closer := Attach(t.Context(), repo, Config{Path: path, Interval: time.Millisecond},
+		slog.New(slog.DiscardHandler))
+
+	if err := storage.SaveGauge(t.Context(), "Alloc", 1); err != nil {
+		t.Fatalf("SaveGauge() error = %v", err)
+	}
+
+	if err := closer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if err := storage.SaveGauge(t.Context(), "Alloc", 2); err != nil {
+		t.Fatalf("SaveGauge() error = %v", err)
+	}
+
+	// Десятки тиков: живая фоновая запись успела бы сохранить новое значение.
+	time.Sleep(50 * time.Millisecond)
+
+	_, restored := attach(t, Config{Path: path, Restore: true})
+	if v, ok, _ := restored.GetGauge(t.Context(), "Alloc"); !ok || v != 1 {
+		t.Errorf("gauge Alloc = %v, %v; want 1, true: the dump changed after Close", v, ok)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("dump directory has %v, want only %s", names, filepath.Base(path))
+	}
+}
+
 // Без файла хранилище остаётся тем же самым, а Close ничего не делает.
 func TestAttachWithoutPathKeepsStorage(t *testing.T) {
 	dir := t.TempDir()

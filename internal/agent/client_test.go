@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/crypto"
+	"github.com/Vortex-art-01/mertic/internal/crypto/cryptotest"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
@@ -21,6 +24,7 @@ type recordedRequest struct {
 	path            string
 	contentType     string
 	contentEncoding string
+	encryption      string
 	sign            string
 	body            []byte
 }
@@ -40,6 +44,18 @@ func newTestServer(t *testing.T, status int) (*Client, *[]recordedRequest) {
 func newTestServerWithKey(t *testing.T, status int, key string) (*Client, *[]recordedRequest) {
 	t.Helper()
 
+	srv, requests := newRecordingServer(t, status, nil)
+
+	return newTestClient(srv.URL, key), requests
+}
+
+// newRecordingServer запускает сервер, который отвечает кодом status и
+// записывает пришедшие запросы. Тело он приводит к исходному JSON, как это
+// делает настоящий сервер: расшифровывает ключом privateKey, если тот задан, и
+// распаковывает.
+func newRecordingServer(t *testing.T, status int, privateKey *rsa.PrivateKey) (*httptest.Server, *[]recordedRequest) {
+	t.Helper()
+
 	var requests []recordedRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := recordedRequest{
@@ -47,11 +63,27 @@ func newTestServerWithKey(t *testing.T, status int, key string) (*Client, *[]rec
 			path:            r.URL.Path,
 			contentType:     r.Header.Get("Content-Type"),
 			contentEncoding: r.Header.Get("Content-Encoding"),
+			encryption:      r.Header.Get(crypto.Header),
 			sign:            r.Header.Get(hash.Header),
 		}
 
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("failed to read request body: %v", err)
+			w.WriteHeader(status)
+			return
+		}
+
+		if privateKey != nil {
+			if body, err = crypto.Decrypt(privateKey, body); err != nil {
+				t.Errorf("failed to decrypt request body: %v", err)
+				w.WriteHeader(status)
+				return
+			}
+		}
+
 		// Агент всегда сжимает тело, поэтому читаем через gzip.
-		zr, err := gzip.NewReader(r.Body)
+		zr, err := gzip.NewReader(bytes.NewReader(body))
 		if err != nil {
 			t.Errorf("failed to open gzip body: %v", err)
 			w.WriteHeader(status)
@@ -68,7 +100,7 @@ func newTestServerWithKey(t *testing.T, status int, key string) (*Client, *[]rec
 	}))
 	t.Cleanup(srv.Close)
 
-	return newTestClient(srv.URL, key), &requests
+	return srv, &requests
 }
 
 // Компрессор переиспользуется, поэтому следующий пакет не должен содержать ничего от
@@ -138,6 +170,10 @@ func TestClientSendBatch(t *testing.T) {
 	if req.contentEncoding != "gzip" {
 		t.Errorf("Content-Encoding = %q, want %q", req.contentEncoding, "gzip")
 	}
+	// Без открытого ключа сервера шифровать нечем.
+	if req.encryption != "" {
+		t.Errorf("%s = %q, want no encryption without a public key", crypto.Header, req.encryption)
+	}
 
 	var got []model.Metrics
 	req.decode(t, &got)
@@ -180,7 +216,7 @@ func TestClientSendBatchErrorStatus(t *testing.T) {
 // newTestClient — клиент с теми же повторами, но без настоящих пауз между
 // ними: проверять расписание задержек — дело тестов пакета retry.
 func newTestClient(baseURL, key string) *Client {
-	c := NewClient(baseURL, key)
+	c := NewClient(baseURL, key, nil)
 	c.delays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
 
 	return c
@@ -342,5 +378,48 @@ func TestClientDoesNotSignWithoutKey(t *testing.T) {
 	}
 	if sign := (*requests)[0].sign; sign != "" {
 		t.Errorf("%s = %q, want no signature without a key", hash.Header, sign)
+	}
+}
+
+// С открытым ключом сервера агент шифрует уже сжатый пакет и помечает запрос
+// заголовком со схемой шифрования. Подпись по-прежнему считается по исходному
+// JSON: сервер проверяет её после расшифровки и распаковки.
+func TestClientEncryptsBatch(t *testing.T) {
+	const signKey = "secret"
+
+	privateKey := cryptotest.Key(t)
+	srv, requests := newRecordingServer(t, http.StatusOK, privateKey)
+
+	client := NewClient(srv.URL, signKey, &privateKey.PublicKey)
+
+	value := 123.45
+	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
+
+	if err := client.SendBatch(t.Context(), batch); err != nil {
+		t.Fatalf("SendBatch: %v", err)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("got %d requests, want 1", len(*requests))
+	}
+
+	req := (*requests)[0]
+	if req.encryption != crypto.Scheme {
+		t.Errorf("%s = %q, want %q", crypto.Header, req.encryption, crypto.Scheme)
+	}
+	// Content-Encoding описывает тело под шифром: после расшифровки это gzip.
+	if req.contentEncoding != "gzip" {
+		t.Errorf("Content-Encoding = %q, want %q", req.contentEncoding, "gzip")
+	}
+
+	var got []model.Metrics
+	req.decode(t, &got)
+
+	if len(got) != 1 || got[0].ID != "Alloc" || got[0].Value == nil || *got[0].Value != value {
+		t.Errorf("body = %+v, want Alloc gauge with value %v", got, value)
+	}
+
+	if !hash.Valid(req.body, signKey, req.sign) {
+		t.Errorf("signature %q does not match decrypted body %q", req.sign, req.body)
 	}
 }
