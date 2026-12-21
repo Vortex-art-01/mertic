@@ -8,12 +8,16 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
 	"github.com/Vortex-art-01/mertic/internal/buildinfo"
@@ -141,19 +145,32 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 		log:           l,
 	})}
 
-	shutdownDone := make(chan struct{})
-	go func() {
-		defer close(shutdownDone)
+	// Адреса занимаются раньше, чем серверы начнут принимать метрики. Если
+	// какой-то из них занят, run возвращает ошибку, ничего не приняв, и дамп
+	// остаётся нетронутым: пустое хранилище затёрло бы уже сохранённые метрики.
+	httpListener, err := net.Listen("tcp", listenAddr(cfg.runAddr))
+	if err != nil {
+		return fmt.Errorf("HTTP server: %w", err)
+	}
 
-		<-ctx.Done()
+	var (
+		grpcSrv      *grpc.Server
+		grpcListener net.Listener
+	)
 
-		l.Info("shutting down server", slog.Any("reason", context.Cause(ctx)))
+	if cfg.grpcAddr != "" {
+		if grpcListener, err = net.Listen("tcp", cfg.grpcAddr); err != nil {
+			_ = httpListener.Close()
 
-		stopServer(srv, shutdownTimeout, l)
-	}()
+			return fmt.Errorf("gRPC server: %w", err)
+		}
+
+		grpcSrv = newGRPCServer(storage, auditor, cfg.trustedSubnet, l)
+	}
 
 	l.Info("running server",
 		slog.String("address", cfg.runAddr),
+		slog.String("grpc address", cfg.grpcAddr),
 		slog.String("storage", storageKind(cfg)),
 		slog.String("file", cfg.fileStorage),
 		slog.Duration("store interval", cfg.storeInterval),
@@ -167,19 +184,53 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 		slog.Bool("audit url", cfg.auditURL != ""),
 		slog.String("pprof", cfg.pprofAddr))
 
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	// Серверы останавливаются вместе: по сигналу или когда один из них упал.
+	// Работать дальше вполовину незачем — агенты, которые ходят на упавший
+	// сервер, свои метрики всё равно не доставят.
+	servers, serversCtx := errgroup.WithContext(ctx)
+
+	servers.Go(func() error {
+		if err := srv.Serve(httpListener); !errors.Is(err, http.ErrServerClosed) {
+			return fmt.Errorf("HTTP server: %w", err)
+		}
+
+		return nil
+	})
+
+	if grpcSrv != nil {
+		servers.Go(func() error {
+			if err := grpcSrv.Serve(grpcListener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				return fmt.Errorf("gRPC server: %w", err)
+			}
+
+			return nil
+		})
 	}
 
-	<-shutdownDone
+	servers.Go(func() error {
+		<-serversCtx.Done()
+
+		l.Info("shutting down server", slog.Any("reason", context.Cause(serversCtx)))
+
+		stopServers(srv, grpcSrv, shutdownTimeout, l)
+
+		return nil
+	})
+
+	serveErr := servers.Wait()
 
 	// Запросов к этому моменту нет, так что в последний дамп попадает всё,
-	// что сервер успел принять. Очереди аудита разбираются уже после него,
-	// в отложенном auditor.Close.
+	// что сервер успел принять. Дамп пишется, даже если сервер упал: адреса он
+	// занял, хранилище восстановил, и всё принятое до сбоя стоит сохранить.
+	// Очереди аудита разбираются уже после дампа, в отложенном auditor.Close.
 	if dumps != nil {
 		if err := dumps.Close(); err != nil {
-			return fmt.Errorf("save metrics on shutdown: %w", err)
+			return errors.Join(serveErr, fmt.Errorf("save metrics on shutdown: %w", err))
 		}
+	}
+
+	if serveErr != nil {
+		return serveErr
 	}
 
 	l.Info("server stopped")
@@ -187,15 +238,40 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 	return nil
 }
 
-// stopServer останавливает srv штатно: закрывает слушатель и ждёт, пока
-// закончатся начатые запросы, но не дольше timeout. Запросы, которые не успели,
-// обрываются вместе с соединениями. Иначе такой запрос мог бы ответить 200 уже
-// после записи последнего дампа, и принятые метрики пропали бы; оборванный же
-// запрос клиент считает неудавшимся.
-func stopServer(srv *http.Server, timeout time.Duration, l *slog.Logger) {
+// listenAddr возвращает адрес, который слушает HTTP-сервер с адресом addr:
+// как и http.Server.ListenAndServe, при пустом адресе — стандартный порт HTTP.
+func listenAddr(addr string) string {
+	if addr == "" {
+		return ":http"
+	}
+
+	return addr
+}
+
+// stopServers останавливает HTTP-сервер и, если он запущен, gRPC-сервер.
+// Останавливаются они одновременно, и на начатые запросы и вызовы у обоих
+// общий timeout: остановка не затягивается вдвое оттого, что серверов два.
+func stopServers(httpSrv *http.Server, grpcSrv *grpc.Server, timeout time.Duration, l *slog.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	var stopping sync.WaitGroup
+
+	stopping.Go(func() { stopHTTPServer(ctx, httpSrv, l) })
+
+	if grpcSrv != nil {
+		stopping.Go(func() { stopGRPCServer(ctx, grpcSrv, l) })
+	}
+
+	stopping.Wait()
+}
+
+// stopHTTPServer останавливает srv штатно: закрывает слушатель и ждёт, пока
+// закончатся начатые запросы, но не дольше, чем до отмены ctx. Запросы, которые
+// не успели, обрываются вместе с соединениями. Иначе такой запрос мог бы
+// ответить 200 уже после записи последнего дампа, и принятые метрики пропали
+// бы; оборванный же запрос клиент считает неудавшимся.
+func stopHTTPServer(ctx context.Context, srv *http.Server, l *slog.Logger) {
 	err := srv.Shutdown(ctx)
 	if err == nil {
 		return

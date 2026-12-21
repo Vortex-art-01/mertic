@@ -13,7 +13,7 @@ import (
 // конфигурации в тесте они убираются, чтобы окружение, в котором запущены
 // тесты, не влияло на результат.
 var agentEnv = []string{
-	"CONFIG", "ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "CRYPTO_KEY",
+	"CONFIG", "ADDRESS", "REPORT_INTERVAL", "POLL_INTERVAL", "KEY", "RATE_LIMIT", "CRYPTO_KEY", "GRPC_ADDRESS",
 }
 
 // parseArgs разбирает конфигурацию так, будто агента запустили с аргументами
@@ -258,6 +258,21 @@ func TestParseFlagsErrors(t *testing.T) {
 		},
 		{name: "нулевой период во флаге", args: []string{"-r", "0"}, wantErr: "REPORT_INTERVAL"},
 		{name: "период в переменной не число", env: map[string]string{"POLL_INTERVAL": "2s"}, wantErr: "POLL_INTERVAL"},
+		{
+			name:    "подпись по gRPC",
+			args:    []string{"--grpc-addr", "localhost:3200", "-k", "secret"},
+			wantErr: "подпись (-k / KEY / key) по gRPC не поддерживается",
+		},
+		{
+			name:    "шифрование по gRPC",
+			env:     map[string]string{"GRPC_ADDRESS": "localhost:3200", "CRYPTO_KEY": "public.pem"},
+			wantErr: "шифрование (--crypto-key / CRYPTO_KEY / crypto_key) по gRPC не поддерживается",
+		},
+		{
+			name:    "подпись по gRPC из файла",
+			args:    []string{"-c", writeConfig(t, `{"grpc_address": "localhost:3200", "key": "secret"}`)},
+			wantErr: "подпись (-k / KEY / key) по gRPC не поддерживается",
+		},
 	}
 
 	for _, tt := range tests {
@@ -417,6 +432,99 @@ func TestParseFlagsCryptoKey(t *testing.T) {
 
 			if got := mustParseArgs(t, tt.args, env).cryptoKey; got != tt.want {
 				t.Errorf("cryptoKey = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Адрес gRPC-сервера, как и остальные параметры, берётся из файла, флага и
+// переменной окружения — в таком порядке старшинства. Без него агент
+// отправляет метрики по HTTP на адрес из -a, и адрес gRPC его не меняет.
+func TestParseFlagsGRPCAddress(t *testing.T) {
+	path := writeConfig(t, `{"grpc_address": "file:3200"}`)
+
+	tests := []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "по умолчанию не задан"},
+		{name: "файл", args: []string{"-c", path}, want: "file:3200"},
+		{name: "флаг", args: []string{"--grpc-addr", "flag:3200"}, want: "flag:3200"},
+		{name: "флаг с одним дефисом", args: []string{"-grpc-addr", "flag:3200"}, want: "flag:3200"},
+		{name: "флаг важнее файла", args: []string{"-c", path, "--grpc-addr", "flag:3200"}, want: "flag:3200"},
+		{name: "переменная окружения", env: "env:3200", want: "env:3200"},
+		{
+			name: "переменная окружения важнее флага и файла",
+			args: []string{"-c", path, "--grpc-addr", "flag:3200"},
+			env:  "env:3200",
+			want: "env:3200",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{}
+			if tt.env != "" {
+				env["GRPC_ADDRESS"] = tt.env
+			}
+
+			cfg := mustParseArgs(t, tt.args, env)
+			if cfg.grpcAddr != tt.want {
+				t.Errorf("grpcAddr = %q, want %q", cfg.grpcAddr, tt.want)
+			}
+			if cfg.runAddr != "localhost:8080" {
+				t.Errorf("runAddr = %q, want the default %q", cfg.runAddr, "localhost:8080")
+			}
+		})
+	}
+}
+
+// Подписи и шифрования у gRPC нет. Агент, которому велели отправлять по gRPC
+// подписанные или зашифрованные метрики, должен остановиться на старте, а не
+// молча отправлять их без подписи и в открытом виде.
+func TestConfigValidateGRPC(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     config
+		wantErr []string
+	}{
+		{name: "gRPC без подписи и шифрования", cfg: config{grpcAddr: "localhost:3200"}},
+		{name: "HTTP с подписью и шифрованием", cfg: config{key: "secret", cryptoKey: "public.pem"}},
+		{
+			name:    "gRPC с подписью",
+			cfg:     config{grpcAddr: "localhost:3200", key: "secret"},
+			wantErr: []string{"-k / KEY / key", "--grpc-addr / GRPC_ADDRESS / grpc_address"},
+		},
+		{
+			name:    "gRPC с шифрованием",
+			cfg:     config{grpcAddr: "localhost:3200", cryptoKey: "public.pem"},
+			wantErr: []string{"--crypto-key / CRYPTO_KEY / crypto_key", "--grpc-addr / GRPC_ADDRESS / grpc_address"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.cfg
+			cfg.reportInterval, cfg.pollInterval, cfg.rateLimit = 10*time.Second, 2*time.Second, 1
+
+			err := cfg.validate()
+
+			if tt.wantErr == nil {
+				if err != nil {
+					t.Fatalf("validate() = %v, ошибки быть не должно", err)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatalf("validate() = nil, ожидалась ошибка про %v", tt.wantErr)
+			}
+			for _, want := range tt.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("validate() = %q, в сообщении нет %s", err, want)
+				}
 			}
 		})
 	}

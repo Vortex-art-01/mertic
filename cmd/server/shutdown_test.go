@@ -206,13 +206,13 @@ func TestStopServerDropsUnfinishedRequests(t *testing.T) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		stopServer(srv, 50*time.Millisecond, slog.New(slog.NewJSONHandler(logs, nil)))
+		stopServers(srv, nil, 50*time.Millisecond, slog.New(slog.NewJSONHandler(logs, nil)))
 	}()
 
 	select {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
-		t.Fatal("stopServer waits for a stuck request past the timeout")
+		t.Fatal("stopServers waits for a stuck request past the timeout")
 	}
 
 	select {

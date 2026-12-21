@@ -12,7 +12,12 @@ import (
 )
 
 type config struct {
-	runAddr        string
+	runAddr string
+
+	// grpcAddr — адрес gRPC-сервера. Если он задан, агент отправляет метрики
+	// по gRPC, а runAddr не использует.
+	grpcAddr string
+
 	pollInterval   time.Duration
 	reportInterval time.Duration
 	key            string
@@ -24,6 +29,7 @@ type config struct {
 // окружения. Параметра, которого в файле нет, поле не получает и остаётся nil.
 type fileConfig struct {
 	Address        *string              `json:"address"`
+	GRPCAddress    *string              `json:"grpc_address"`
 	ReportInterval *configfile.Duration `json:"report_interval"`
 	PollInterval   *configfile.Duration `json:"poll_interval"`
 	Key            *string              `json:"key"`
@@ -45,6 +51,8 @@ func parseFlags() (config, error) {
 	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
 	flag.StringVar(&configPath, "config", "", "путь до файла конфигурации в формате JSON (то же, что -c)")
 	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
+	flag.StringVar(&cfg.grpcAddr, "grpc-addr", "",
+		"адрес gRPC-сервера, например localhost:3200 (пустой — отправлять по HTTP на адрес из -a)")
 	flag.IntVar(&reportInterval, "r", 10, "частота отправки метрик на сервер, сек (минимум 1)")
 	flag.IntVar(&pollInterval, "p", 2, "частота опроса метрик из пакета runtime, сек (минимум 1)")
 	flag.StringVar(&cfg.key, "k", "", "ключ подписи передаваемых данных (пустой — не подписывать)")
@@ -70,6 +78,7 @@ func parseFlags() (config, error) {
 	}
 
 	envString("ADDRESS", &cfg.runAddr)
+	envString("GRPC_ADDRESS", &cfg.grpcAddr)
 	envString("KEY", &cfg.key)
 	envString("CRYPTO_KEY", &cfg.cryptoKey)
 
@@ -92,6 +101,7 @@ func parseFlags() (config, error) {
 // задан флаг: флаг важнее файла.
 func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
 	configfile.Apply(fs, "a", &cfg.runAddr, f.Address)
+	configfile.Apply(fs, "grpc-addr", &cfg.grpcAddr, f.GRPCAddress)
 	configfile.Apply(fs, "r", &cfg.reportInterval, (*time.Duration)(f.ReportInterval))
 	configfile.Apply(fs, "p", &cfg.pollInterval, (*time.Duration)(f.PollInterval))
 	configfile.Apply(fs, "k", &cfg.key, f.Key)
@@ -143,7 +153,21 @@ func envSeconds(name string, dst *time.Duration) error {
 // воркеров отправлять пакеты некому. Флаги и переменные окружения задают
 // периоды целыми секундами, так что для них это значит «не меньше секунды»;
 // в файле можно указать и меньше, например "500ms".
+//
+// Подписывать и шифровать пакеты агент умеет только по HTTP. Если вместе с
+// адресом gRPC-сервера задан ключ подписи или открытый ключ сервера, агент тоже
+// не запускается: пакеты ушли бы без подписи и шифрования, о которых просили.
 func (c config) validate() error {
+	if c.grpcAddr != "" && c.key != "" {
+		return errors.New("подпись (-k / KEY / key) по gRPC не поддерживается: " +
+			"уберите ключ или адрес gRPC-сервера (--grpc-addr / GRPC_ADDRESS / grpc_address)")
+	}
+
+	if c.grpcAddr != "" && c.cryptoKey != "" {
+		return errors.New("шифрование (--crypto-key / CRYPTO_KEY / crypto_key) по gRPC не поддерживается: " +
+			"уберите путь до ключа или адрес gRPC-сервера (--grpc-addr / GRPC_ADDRESS / grpc_address)")
+	}
+
 	if c.reportInterval <= 0 {
 		return fmt.Errorf(
 			"частота отправки метрик (-r / REPORT_INTERVAL / report_interval) должна быть больше нуля, получено %s",

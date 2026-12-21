@@ -17,7 +17,7 @@ import (
 // тесты, не влияло на результат.
 var serverEnv = []string{
 	"CONFIG", "ADDRESS", "STORE_INTERVAL", "FILE_STORAGE_PATH", "RESTORE", "DATABASE_DSN",
-	"KEY", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS", "CRYPTO_KEY", "TRUSTED_SUBNET",
+	"KEY", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS", "CRYPTO_KEY", "TRUSTED_SUBNET", "GRPC_ADDRESS",
 }
 
 // parseArgs разбирает конфигурацию так, будто сервер запустили с аргументами
@@ -89,6 +89,7 @@ func TestParseFlagsDefaults(t *testing.T) {
 func TestParseFlagsConfigFile(t *testing.T) {
 	path := writeConfig(t, `{
 		"address": "file:8080",
+		"grpc_address": "file:3200",
 		"restore": false,
 		"store_interval": "1m30s",
 		"store_file": "file-metrics.json",
@@ -104,6 +105,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 	flags := []string{
 		"-c", path,
 		"-a", "flag:8080",
+		"--grpc-addr", "flag:3200",
 		// Явно заданный флаг важнее файла, даже если совпадает со значением по
 		// умолчанию.
 		"-r=true",
@@ -120,6 +122,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 
 	env := map[string]string{
 		"ADDRESS":           "env:8080",
+		"GRPC_ADDRESS":      "env:3200",
 		"RESTORE":           "false",
 		"STORE_INTERVAL":    "7",
 		"FILE_STORAGE_PATH": "env-metrics.json",
@@ -134,6 +137,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 
 	fromEnv := config{
 		runAddr:       "env:8080",
+		grpcAddr:      "env:3200",
 		restore:       false,
 		storeInterval: 7 * time.Second,
 		fileStorage:   "env-metrics.json",
@@ -157,6 +161,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 			args: []string{"-c", path},
 			want: config{
 				runAddr:       "file:8080",
+				grpcAddr:      "file:3200",
 				restore:       false,
 				storeInterval: 90 * time.Second,
 				fileStorage:   "file-metrics.json",
@@ -174,6 +179,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 			args: flags,
 			want: config{
 				runAddr:       "flag:8080",
+				grpcAddr:      "flag:3200",
 				restore:       true,
 				storeInterval: 5 * time.Second,
 				fileStorage:   "flag-metrics.json",
@@ -381,6 +387,46 @@ func TestParseFlagsPprof(t *testing.T) {
 
 			if got := mustParseArgs(t, tt.args, env).pprofAddr; got != tt.want {
 				t.Errorf("pprofAddr = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// gRPC-сервер, как и pprof, включается адресом: без него сервер принимает
+// метрики только по HTTP.
+func TestParseFlagsGRPCAddress(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  string
+		want string
+	}{
+		{name: "по умолчанию выключен"},
+		{name: "флаг", args: []string{"--grpc-addr", "localhost:3200"}, want: "localhost:3200"},
+		{name: "флаг с одним дефисом", args: []string{"-grpc-addr", ":3200"}, want: ":3200"},
+		{name: "переменная окружения", env: "localhost:3300", want: "localhost:3300"},
+		{
+			name: "переменная окружения важнее флага",
+			args: []string{"--grpc-addr", "localhost:3200"},
+			env:  "localhost:3300",
+			want: "localhost:3300",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{}
+			if tt.env != "" {
+				env["GRPC_ADDRESS"] = tt.env
+			}
+
+			cfg := mustParseArgs(t, tt.args, env)
+			if cfg.grpcAddr != tt.want {
+				t.Errorf("grpcAddr = %q, want %q", cfg.grpcAddr, tt.want)
+			}
+			// Адрес gRPC-сервера не трогает адрес HTTP-сервера.
+			if cfg.runAddr != "localhost:8080" {
+				t.Errorf("runAddr = %q, want the default %q", cfg.runAddr, "localhost:8080")
 			}
 		})
 	}

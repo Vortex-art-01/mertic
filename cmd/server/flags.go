@@ -14,7 +14,12 @@ import (
 )
 
 type config struct {
-	runAddr       string
+	runAddr string
+
+	// grpcAddr — адрес gRPC-сервера. Пустой — gRPC выключен, метрики
+	// принимаются только по HTTP.
+	grpcAddr string
+
 	storeInterval time.Duration
 	fileStorage   string
 	restore       bool
@@ -35,6 +40,7 @@ type config struct {
 // в файле нет, поле не получает и остаётся nil.
 type fileConfig struct {
 	Address       *string              `json:"address"`
+	GRPCAddress   *string              `json:"grpc_address"`
 	Restore       *bool                `json:"restore"`
 	StoreInterval *configfile.Duration `json:"store_interval"`
 	StoreFile     *string              `json:"store_file"`
@@ -60,6 +66,8 @@ func parseFlags() (config, error) {
 	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
 	flag.StringVar(&configPath, "config", "", "путь до файла конфигурации в формате JSON (то же, что -c)")
 	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
+	flag.StringVar(&cfg.grpcAddr, "grpc-addr", "",
+		"адрес gRPC-сервера, например localhost:3200 (пустой — gRPC выключен)")
 	flag.Int64Var(&storeInterval, "i", 300, "интервал сохранения метрик на диск, сек (0 — писать синхронно)")
 	flag.StringVar(&cfg.fileStorage, "f", "/tmp/metrics-db.json", "путь до файла с сохранёнными метриками")
 	flag.BoolVar(&cfg.restore, "r", true, "загружать ранее сохранённые метрики при старте")
@@ -109,6 +117,7 @@ func parseFlags() (config, error) {
 // задан флаг: флаг важнее файла.
 func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
 	configfile.Apply(fs, "a", &cfg.runAddr, f.Address)
+	configfile.Apply(fs, "grpc-addr", &cfg.grpcAddr, f.GRPCAddress)
 	configfile.Apply(fs, "r", &cfg.restore, f.Restore)
 	configfile.Apply(fs, "i", &cfg.storeInterval, (*time.Duration)(f.StoreInterval))
 	configfile.Apply(fs, "f", &cfg.fileStorage, f.StoreFile)
@@ -125,6 +134,7 @@ func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
 // и файла конфигурации. Заданная пустой переменная тоже считается заданной.
 func applyEnv(cfg *config) error {
 	envString("ADDRESS", &cfg.runAddr)
+	envString("GRPC_ADDRESS", &cfg.grpcAddr)
 	envString("FILE_STORAGE_PATH", &cfg.fileStorage)
 	envString("DATABASE_DSN", &cfg.databaseDSN)
 	envString("KEY", &cfg.key)

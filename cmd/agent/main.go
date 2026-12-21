@@ -45,12 +45,32 @@ func main() {
 		publicKey = key
 	}
 
+	// С адресом gRPC-сервера метрики уходят по gRPC, иначе — по HTTP.
+	var (
+		sender   agent.MetricsSender
+		protocol = "http"
+		address  = cfg.runAddr
+	)
+
+	if cfg.grpcAddr != "" {
+		client, err := agent.NewGRPCClient(cfg.grpcAddr)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer client.Close()
+
+		sender, protocol, address = client, "grpc", cfg.grpcAddr
+	} else {
+		sender = agent.NewClient("http://"+cfg.runAddr, cfg.key, publicKey)
+	}
+
 	ctx, stop := shutdown.NotifyContext(context.Background())
 	defer stop()
 
 	l := logger.New(os.Stdout)
 	l.Info("running agent",
-		slog.String("server_address", cfg.runAddr),
+		slog.String("protocol", protocol),
+		slog.String("server_address", address),
 		slog.String("poll_interval", cfg.pollInterval.String()),
 		slog.String("report_interval", cfg.reportInterval.String()),
 		slog.Int("rate_limit", cfg.rateLimit),
@@ -58,8 +78,7 @@ func main() {
 		slog.Bool("encrypted", publicKey != nil),
 	)
 
-	client := agent.NewClient("http://"+cfg.runAddr, cfg.key, publicKey)
-	a := agent.New(client, cfg.pollInterval, cfg.reportInterval, cfg.rateLimit, l)
+	a := agent.New(sender, cfg.pollInterval, cfg.reportInterval, cfg.rateLimit, l)
 	a.Run(ctx)
 
 	l.Info("agent stopped")
