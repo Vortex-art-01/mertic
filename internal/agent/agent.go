@@ -3,7 +3,9 @@
 // [Collector] накапливает метрики между отправками, [Client] отправляет пакет на
 // POST /updates/, а [Agent] запускает их по расписанию: опрашивает источники
 // каждые pollInterval, раз в reportInterval собирает пакет и передаёт его
-// воркерам, число которых ограничивает одновременные запросы к серверу.
+// воркерам, число которых ограничивает одновременные запросы к серверу. При
+// остановке агент дожидается начатых отправок и отправляет остаток последним
+// пакетом.
 package agent
 
 import (
@@ -14,6 +16,11 @@ import (
 
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
+
+// shutdownTimeout — сколько после остановки агент ждёт начатые отправки и
+// последний пакет. Десяти секунд хватает, чтобы одна отправка прошла все
+// повторы с паузами 1s, 3s и 5s.
+const shutdownTimeout = 10 * time.Second
 
 // MetricsSender отправляет пакет метрик на сервер. Его реализует [Client].
 type MetricsSender interface {
@@ -36,6 +43,10 @@ type Agent struct {
 	pollInterval   time.Duration
 	reportInterval time.Duration
 	rateLimit      int
+
+	// shutdownTimeout — всегда одноимённая константа; поле есть, чтобы тесты
+	// не ждали её по десять секунд.
+	shutdownTimeout time.Duration
 }
 
 // New возвращает агента, который каждые pollInterval опрашивает метрики, раз в
@@ -48,46 +59,67 @@ func New(sender MetricsSender, pollInterval, reportInterval time.Duration, rateL
 	}
 
 	return &Agent{
-		collector:      NewCollector(),
-		sender:         sender,
-		log:            l,
-		pollInterval:   pollInterval,
-		reportInterval: reportInterval,
-		rateLimit:      rateLimit,
+		collector:       NewCollector(),
+		sender:          sender,
+		log:             l,
+		pollInterval:    pollInterval,
+		reportInterval:  reportInterval,
+		rateLimit:       rateLimit,
+		shutdownTimeout: shutdownTimeout,
 	}
 }
 
-// Run опрашивает и отправляет метрики, пока не отменён ctx, и возвращается, когда
-// остановятся все горутины агента. Если пакет так и не удалось отправить,
-// приращение PollCount не теряется: оно уйдёт со следующим пакетом.
+// Run опрашивает и отправляет метрики, пока не отменён ctx. Если пакет так и не
+// удалось отправить, приращение PollCount не теряется: оно уйдёт со следующим
+// пакетом.
+//
+// Отмена ctx останавливает агент штатно: опрос и отчёты прекращаются, а
+// начатые отправки продолжаются — отмена их не прерывает. Когда они
+// закончатся, агент последним пакетом отправляет всё, что накопилось с
+// прошлой отправки: свежие значения и приращения PollCount, в том числе из
+// неудавшихся отправок. На всё это у него десять секунд; что не успело уйти,
+// теряется, оставляя запись в логе. Run возвращается, когда остановятся все
+// горутины агента.
 func (a *Agent) Run(ctx context.Context) {
+	// Отправки живут дольше ctx: начатые к остановке должны дойти до сервера.
+	// Прерывает их только истёкший shutdownTimeout.
+	sendCtx, cancelSends := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelSends()
+
 	batches := make(chan batch)
-
-	sources := []func(context.Context){
-		a.pollRuntime,
-		a.pollSystem,
-		func(ctx context.Context) { a.report(ctx, batches) },
-	}
-
-	var running sync.WaitGroup
-
-	for _, source := range sources {
-		running.Go(func() { source(ctx) })
-	}
 
 	var workers sync.WaitGroup
 
 	for range a.rateLimit {
 		workers.Go(func() {
 			for b := range batches {
-				a.send(ctx, b)
+				a.send(sendCtx, b)
 			}
 		})
 	}
 
-	running.Wait()
+	var sources sync.WaitGroup
+
+	sources.Go(func() { a.pollRuntime(ctx) })
+	sources.Go(func() { a.pollSystem(ctx) })
+	sources.Go(func() { a.report(ctx, batches) })
+
+	<-ctx.Done()
+
+	a.log.Info("stopping agent",
+		slog.Any("reason", context.Cause(ctx)), slog.String("timeout", a.shutdownTimeout.String()))
+
+	deadline := time.AfterFunc(a.shutdownTimeout, cancelSends)
+	defer deadline.Stop()
+
+	sources.Wait()
 	close(batches)
 	workers.Wait()
+
+	// Последний пакет уходит после всех начатых: так свежие значения gauge не
+	// перезапишутся на сервере старыми, а приращения из неудавшихся отправок
+	// уже вернулись в коллектор.
+	a.flush(sendCtx)
 }
 
 func (a *Agent) pollRuntime(ctx context.Context) {
@@ -132,8 +164,9 @@ func (a *Agent) report(ctx context.Context, batches chan<- batch) {
 			select {
 			case batches <- b:
 			case <-ctx.Done():
-				// Пакет уже никто не разберёт — возвращаем приращение,
-				// чтобы оно не потерялось вместе с ним.
+				// Агент останавливается, и пакет уже не встанет в очередь.
+				// Значения gauge уйдут с последним пакетом, а приращение
+				// возвращается в коллектор, чтобы уйти вместе с ними.
 				a.collector.AddPollCount(b.delta)
 				return
 			}
@@ -172,4 +205,29 @@ func (a *Agent) send(ctx context.Context, b batch) {
 
 		a.collector.AddPollCount(b.delta)
 	}
+}
+
+// flush отправляет при остановке всё, что накопилось с прошлой отправки.
+// Следующего пакета не будет, поэтому неудача здесь означает потерю: в лог
+// уходит, сколько опросов PollCount не дошло до сервера.
+func (a *Agent) flush(ctx context.Context) {
+	b := a.collect()
+	if len(b.metrics) == 0 {
+		return
+	}
+
+	if err := a.sender.SendBatch(ctx, b.metrics); err != nil {
+		a.log.Error("failed to send remaining metrics, they are lost",
+			slog.Int("count", len(b.metrics)), slog.Int64("poll_count", b.delta),
+			slog.Any("error", err))
+
+		// Коллектор по-прежнему знает, сколько опросов не дошло, — на случай,
+		// если агент запустят снова.
+		a.collector.AddPollCount(b.delta)
+
+		return
+	}
+
+	a.log.Info("remaining metrics sent",
+		slog.Int("count", len(b.metrics)), slog.Int64("poll_count", b.delta))
 }

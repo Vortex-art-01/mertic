@@ -28,6 +28,11 @@ type File struct {
 	path    string
 	storage Storage
 	l       *slog.Logger
+
+	// stop и stopped задаёт start, если дамп пишется в фоне: stop
+	// останавливает запись, а stopped закрывается, когда она остановилась.
+	stop    context.CancelFunc
+	stopped chan struct{}
 }
 
 // newFile создаёт дамп и, если попросили, сразу восстанавливает из него
@@ -44,9 +49,28 @@ func newFile(ctx context.Context, path string, storage Storage, restore bool, l 
 	return f
 }
 
-// Close дописывает последний дамп. Контекст сервера к этому моменту уже
-// отменён, поэтому последняя запись идёт с чистым.
+// start пишет дамп в фоне раз в interval, пока не отменён ctx или не вызван Close.
+func (f *File) start(ctx context.Context, interval time.Duration) {
+	ctx, f.stop = context.WithCancel(ctx)
+	f.stopped = make(chan struct{})
+
+	go func() {
+		defer close(f.stopped)
+
+		f.run(ctx, interval)
+	}()
+}
+
+// Close останавливает фоновую запись, дожидается её и дописывает последний
+// дамп. Так последняя запись не пересекается с фоновой, а та не оборвётся на
+// выходе из процесса, оставив рядом с дампом временный файл. Контекст сервера к
+// этому моменту уже отменён, поэтому последняя запись идёт с чистым.
 func (f *File) Close() error {
+	if f.stop != nil {
+		f.stop()
+		<-f.stopped
+	}
+
 	return f.save(context.Background())
 }
 

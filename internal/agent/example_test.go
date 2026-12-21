@@ -12,10 +12,13 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/agent"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/model"
+	"github.com/Vortex-art-01/mertic/internal/realip"
 )
 
 // Клиент отправляет пакет одним запросом POST /updates/: JSON-массив метрик,
-// сжатый gzip и подписанный ключом. Тестовый сервер печатает, что к нему пришло.
+// сжатый gzip и подписанный ключом. В X-Real-IP он передаёт адрес, с которого
+// ходит на сервер: сервер здесь на том же хосте и слушает 127.0.0.1, так что и
+// адрес такой. Тестовый сервер печатает, что к нему пришло.
 func ExampleClient_SendBatch() {
 	const key = "secret"
 
@@ -23,6 +26,7 @@ func ExampleClient_SendBatch() {
 		fmt.Println(r.Method, r.URL.Path)
 		fmt.Println("Content-Type:", r.Header.Get("Content-Type"))
 		fmt.Println("Content-Encoding:", r.Header.Get("Content-Encoding"))
+		fmt.Println("X-Real-IP:", r.Header.Get(realip.Header))
 
 		zr, err := gzip.NewReader(r.Body)
 		if err != nil {
@@ -43,7 +47,7 @@ func ExampleClient_SendBatch() {
 
 	alloc, pollCount := 1024.0, int64(5)
 
-	client := agent.NewClient(srv.URL, key)
+	client := agent.NewClient(srv.URL, key, nil)
 
 	err := client.SendBatch(context.Background(), []model.Metrics{
 		{ID: "Alloc", MType: model.Gauge, Value: &alloc},
@@ -57,6 +61,7 @@ func ExampleClient_SendBatch() {
 	// POST /updates/
 	// Content-Type: application/json
 	// Content-Encoding: gzip
+	// X-Real-IP: 127.0.0.1
 	// [{"id":"Alloc","type":"gauge","value":1024},{"id":"PollCount","type":"counter","delta":5}]
 	// signed: true
 }
