@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,7 @@ import (
 // тесты, не влияло на результат.
 var serverEnv = []string{
 	"CONFIG", "ADDRESS", "STORE_INTERVAL", "FILE_STORAGE_PATH", "RESTORE", "DATABASE_DSN",
-	"KEY", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS", "CRYPTO_KEY",
+	"KEY", "AUDIT_FILE", "AUDIT_URL", "PPROF_ADDRESS", "CRYPTO_KEY", "TRUSTED_SUBNET",
 }
 
 // parseArgs разбирает конфигурацию так, будто сервер запустили с аргументами
@@ -96,7 +97,8 @@ func TestParseFlagsConfigFile(t *testing.T) {
 		"audit_file": "file-audit.log",
 		"audit_url": "http://file/audit",
 		"pprof_address": "file:6060",
-		"crypto_key": "file.pem"
+		"crypto_key": "file.pem",
+		"trusted_subnet": "10.0.0.0/8"
 	}`)
 
 	flags := []string{
@@ -113,6 +115,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 		"-audit-url", "http://flag/audit",
 		"-pprof-addr", "flag:6060",
 		"-crypto-key", "flag.pem",
+		"-t", "172.16.0.0/12",
 	}
 
 	env := map[string]string{
@@ -126,6 +129,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 		"AUDIT_URL":         "http://env/audit",
 		"PPROF_ADDRESS":     "env:6060",
 		"CRYPTO_KEY":        "env.pem",
+		"TRUSTED_SUBNET":    "192.168.0.0/16",
 	}
 
 	fromEnv := config{
@@ -139,6 +143,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 		auditURL:      "http://env/audit",
 		pprofAddr:     "env:6060",
 		cryptoKey:     "env.pem",
+		trustedSubnet: netip.MustParsePrefix("192.168.0.0/16"),
 	}
 
 	tests := []struct {
@@ -161,6 +166,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 				auditURL:      "http://file/audit",
 				pprofAddr:     "file:6060",
 				cryptoKey:     "file.pem",
+				trustedSubnet: netip.MustParsePrefix("10.0.0.0/8"),
 			},
 		},
 		{
@@ -177,6 +183,7 @@ func TestParseFlagsConfigFile(t *testing.T) {
 				auditURL:      "http://flag/audit",
 				pprofAddr:     "flag:6060",
 				cryptoKey:     "flag.pem",
+				trustedSubnet: netip.MustParsePrefix("172.16.0.0/12"),
 			},
 		},
 		{
@@ -283,6 +290,26 @@ func TestParseFlagsErrors(t *testing.T) {
 		},
 		{name: "STORE_INTERVAL не число", env: map[string]string{"STORE_INTERVAL": "5s"}, wantErr: "STORE_INTERVAL"},
 		{name: "RESTORE не булево", env: map[string]string{"RESTORE": "maybe"}, wantErr: "RESTORE"},
+		{
+			name:    "подсеть без маски в файле",
+			args:    []string{"-c", writeConfig(t, `{"trusted_subnet": "192.168.1.10"}`)},
+			wantErr: `"192.168.1.10"`,
+		},
+		{
+			name:    "подсеть числом",
+			args:    []string{"-c", writeConfig(t, `{"trusted_subnet": 24}`)},
+			wantErr: "trusted_subnet",
+		},
+		{
+			name:    "TRUSTED_SUBNET без маски",
+			env:     map[string]string{"TRUSTED_SUBNET": "192.168.1.10"},
+			wantErr: "TRUSTED_SUBNET",
+		},
+		{
+			name:    "TRUSTED_SUBNET с маской длиннее адреса",
+			env:     map[string]string{"TRUSTED_SUBNET": "10.0.0.0/33"},
+			wantErr: "TRUSTED_SUBNET",
+		},
 	}
 
 	for _, tt := range tests {
@@ -448,6 +475,62 @@ func TestParseFlagsCryptoKey(t *testing.T) {
 
 			if got := mustParseArgs(t, tt.args, env).cryptoKey; got != tt.want {
 				t.Errorf("cryptoKey = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Без параметров подсеть не задана, и сервер принимает метрики от всех.
+// Переменная окружения, как и везде, важнее флага и файла, а заданная пустой —
+// снимает ограничение из флага или файла.
+func TestParseFlagsTrustedSubnet(t *testing.T) {
+	path := writeConfig(t, `{"trusted_subnet": "10.0.0.0/8"}`)
+
+	tests := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want string // пустая строка — подсеть не задана
+	}{
+		{name: "по умолчанию не задана"},
+		{name: "флаг", args: []string{"-t", "192.168.1.0/24"}, want: "192.168.1.0/24"},
+		{name: "файл", args: []string{"-c", path}, want: "10.0.0.0/8"},
+		{
+			name: "переменная окружения",
+			env:  map[string]string{"TRUSTED_SUBNET": "192.168.1.0/24"},
+			want: "192.168.1.0/24",
+		},
+		{
+			name: "переменная окружения важнее флага",
+			args: []string{"-t", "10.0.0.0/8"},
+			env:  map[string]string{"TRUSTED_SUBNET": "192.168.1.0/24"},
+			want: "192.168.1.0/24",
+		},
+		{
+			name: "пустая переменная снимает ограничение из файла",
+			args: []string{"-c", path},
+			env:  map[string]string{"TRUSTED_SUBNET": ""},
+		},
+		{
+			name: "пустой флаг снимает ограничение из файла",
+			args: []string{"-c", path, "-t", ""},
+		},
+		{name: "пустая строка в файле", args: []string{"-c", writeConfig(t, `{"trusted_subnet": ""}`)}},
+		// Биты хоста не меняют сеть, поэтому отбрасываются: в логе подсеть
+		// записана так, как её принято записывать.
+		{name: "биты хоста", args: []string{"-t", "192.168.1.10/24"}, want: "192.168.1.0/24"},
+		{name: "IPv6", args: []string{"-t", "fd00::/8"}, want: "fd00::/8"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var want netip.Prefix
+			if tt.want != "" {
+				want = netip.MustParsePrefix(tt.want)
+			}
+
+			if got := mustParseArgs(t, tt.args, tt.env).trustedSubnet; got != want {
+				t.Errorf("trustedSubnet = %v, want %v", got, want)
 			}
 		})
 	}

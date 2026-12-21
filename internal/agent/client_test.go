@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/crypto/cryptotest"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/model"
+	"github.com/Vortex-art-01/mertic/internal/realip"
 )
 
 type recordedRequest struct {
@@ -26,6 +28,8 @@ type recordedRequest struct {
 	contentEncoding string
 	encryption      string
 	sign            string
+	realIP          string
+	remoteIP        string // адрес, с которого пришло соединение
 	body            []byte
 }
 
@@ -65,7 +69,14 @@ func newRecordingServer(t *testing.T, status int, privateKey *rsa.PrivateKey) (*
 			contentEncoding: r.Header.Get("Content-Encoding"),
 			encryption:      r.Header.Get(crypto.Header),
 			sign:            r.Header.Get(hash.Header),
+			realIP:          r.Header.Get(realip.Header),
 		}
+
+		remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			t.Errorf("failed to split remote address %q: %v", r.RemoteAddr, err)
+		}
+		rec.remoteIP = remoteIP
 
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -186,6 +197,31 @@ func TestClientSendBatch(t *testing.T) {
 	}
 	if got[1].ID != "PollCount" || got[1].Delta == nil || *got[1].Delta != delta {
 		t.Errorf("body[1] = %+v, want PollCount counter with delta %d", got[1], delta)
+	}
+}
+
+// В X-Real-IP агент передаёт тот адрес, с которого пришло соединение: без
+// прокси сервер видит его у соединения и сам.
+func TestClientSendsRealIP(t *testing.T) {
+	client, requests := newTestServer(t, http.StatusOK)
+
+	value := 1.0
+	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
+
+	if err := client.SendBatch(t.Context(), batch); err != nil {
+		t.Fatalf("SendBatch: %v", err)
+	}
+
+	if len(*requests) != 1 {
+		t.Fatalf("got %d requests, want 1", len(*requests))
+	}
+
+	req := (*requests)[0]
+	if req.realIP == "" {
+		t.Fatalf("request has no %s header", realip.Header)
+	}
+	if req.realIP != req.remoteIP {
+		t.Errorf("%s = %q, want the connection address %q", realip.Header, req.realIP, req.remoteIP)
 	}
 }
 

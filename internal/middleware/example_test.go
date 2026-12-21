@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -18,6 +19,7 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/httpbody"
 	"github.com/Vortex-art-01/mertic/internal/middleware"
+	"github.com/Vortex-art-01/mertic/internal/realip"
 )
 
 // Тело больше предела хендлер дочитать не может: чтение обрывается ошибкой
@@ -196,4 +198,32 @@ func ExampleWithDecrypt() {
 	// encrypted: 200 [{"id":"Alloc","type":"gauge","value":1024}]
 	// plain: 200 [{"id":"Alloc","type":"gauge","value":1024}]
 	// wrong key: 400 failed to decrypt request body
+}
+
+// Агент сообщает свой адрес в заголовке X-Real-IP, а сервер принимает метрики
+// только от агентов из доверенной подсети. Запрос с адресом вне подсети или
+// без заголовка отклоняется с кодом 403.
+func ExampleWithTrustedSubnet() {
+	router := chi.NewRouter()
+	router.Use(middleware.WithTrustedSubnet(netip.MustParsePrefix("192.168.1.0/24")))
+	router.Post("/updates/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "accepted")
+	})
+
+	for _, ip := range []string{"192.168.1.10", "10.0.0.7", ""} {
+		req := httptest.NewRequest(http.MethodPost, "/updates/", nil)
+		if ip != "" {
+			req.Header.Set(realip.Header, ip)
+		}
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		fmt.Printf("%q: %d %s\n", ip, rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+
+	// Output:
+	// "192.168.1.10": 200 accepted
+	// "10.0.0.7": 403 agent is not in the trusted subnet
+	// "": 403 missing or invalid X-Real-IP header
 }

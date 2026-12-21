@@ -9,6 +9,7 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"time"
 
@@ -131,12 +132,13 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 	}
 
 	srv := &http.Server{Addr: cfg.runAddr, Handler: newRouter(routerDeps{
-		storage:    storage,
-		pinger:     pinger,
-		auditor:    auditor,
-		key:        cfg.key,
-		privateKey: privateKey,
-		log:        l,
+		storage:       storage,
+		pinger:        pinger,
+		auditor:       auditor,
+		key:           cfg.key,
+		privateKey:    privateKey,
+		trustedSubnet: cfg.trustedSubnet,
+		log:           l,
 	})}
 
 	shutdownDone := make(chan struct{})
@@ -158,6 +160,9 @@ func run(ctx context.Context, cfg config, l *slog.Logger) error {
 		slog.Bool("restore", cfg.restore),
 		slog.Bool("signed", cfg.key != ""),
 		slog.String("crypto key", cfg.cryptoKey),
+		// Пустая подсеть попадает в JSON-лог пустой строкой: так пишет её
+		// netip.Prefix.MarshalText.
+		slog.Any("trusted subnet", cfg.trustedSubnet),
 		slog.String("audit file", cfg.auditFile),
 		slog.Bool("audit url", cfg.auditURL != ""),
 		slog.String("pprof", cfg.pprofAddr))
@@ -240,12 +245,13 @@ func registerAuditObservers(subject *audit.Subject, cfg config) error {
 }
 
 type routerDeps struct {
-	storage    metricsStorage
-	pinger     ping.Pinger
-	auditor    *audit.Subject
-	key        string
-	privateKey *rsa.PrivateKey
-	log        *slog.Logger
+	storage       metricsStorage
+	pinger        ping.Pinger
+	auditor       *audit.Subject
+	key           string
+	privateKey    *rsa.PrivateKey
+	trustedSubnet netip.Prefix
+	log           *slog.Logger
 }
 
 func newRouter(deps routerDeps) http.Handler {
@@ -272,17 +278,25 @@ func newRouter(deps routerDeps) http.Handler {
 	r.Get("/", index.New(deps.storage, deps.log))
 	r.Get("/ping", ping.New(deps.pinger, deps.log))
 	r.Get("/value/{type}/{name}", value.New(deps.storage, deps.log))
-
-	r.Post("/update", updateJSON)
-	r.Post("/update/", updateJSON)
-	r.Post("/updates", updatesJSON)
-	r.Post("/updates/", updatesJSON)
 	r.Post("/value", valueJSON)
 	r.Post("/value/", valueJSON)
 
-	r.Post("/update/gauge/{name}/{value}", gauge.New(deps.storage, deps.auditor, deps.log))
-	r.Post("/update/counter/{name}/{value}", counter.New(deps.storage, deps.auditor, deps.log))
-	r.Post("/update/{type}/{name}/{value}", unknowntype.New())
+	// Доверенная подсеть решает, кто может присылать метрики, поэтому стоит
+	// только на маршрутах обновления. Читать метрики можно и без заголовка
+	// X-Real-IP: страницу со всеми метриками открывают в браузере, а он такого
+	// заголовка не ставит.
+	r.Group(func(r chi.Router) {
+		r.Use(middleware.WithTrustedSubnet(deps.trustedSubnet))
+
+		r.Post("/update", updateJSON)
+		r.Post("/update/", updateJSON)
+		r.Post("/updates", updatesJSON)
+		r.Post("/updates/", updatesJSON)
+
+		r.Post("/update/gauge/{name}/{value}", gauge.New(deps.storage, deps.auditor, deps.log))
+		r.Post("/update/counter/{name}/{value}", counter.New(deps.storage, deps.auditor, deps.log))
+		r.Post("/update/{type}/{name}/{value}", unknowntype.New())
+	})
 
 	return r
 }

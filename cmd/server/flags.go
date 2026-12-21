@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding"
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"time"
@@ -22,6 +24,10 @@ type config struct {
 	auditURL      string
 	pprofAddr     string
 	cryptoKey     string
+
+	// trustedSubnet — подсеть, из которой сервер принимает метрики. Нулевое
+	// значение — подсеть не задана, метрики принимаются от всех.
+	trustedSubnet netip.Prefix
 }
 
 // fileConfig — файл конфигурации сервера. Ключи повторяют имена переменных
@@ -38,6 +44,7 @@ type fileConfig struct {
 	AuditURL      *string              `json:"audit_url"`
 	PprofAddress  *string              `json:"pprof_address"`
 	CryptoKey     *string              `json:"crypto_key"`
+	TrustedSubnet *netip.Prefix        `json:"trusted_subnet"`
 }
 
 // parseFlags собирает конфигурацию сервера. Источники по возрастанию
@@ -64,6 +71,10 @@ func parseFlags() (config, error) {
 	flag.StringVar(&cfg.pprofAddr, "pprof-addr", "", "адрес профилировщика net/http/pprof (пустой — выключен)")
 	flag.StringVar(&cfg.cryptoKey, "crypto-key", "",
 		"путь до PEM-файла с закрытым ключом RSA для расшифровки запросов (пустой — зашифрованные запросы отклоняются)")
+	// Подсеть из флага, из файла и из переменной окружения разбирает один и тот
+	// же метод netip.Prefix.UnmarshalText, так что и запись, и ошибки у них общие.
+	flag.TextVar(&cfg.trustedSubnet, "t", netip.Prefix{},
+		"доверенная подсеть агентов в нотации CIDR, например 192.168.1.0/24 (пустая — принимать метрики от всех)")
 
 	flag.Parse()
 
@@ -87,6 +98,10 @@ func parseFlags() (config, error) {
 
 	cfg.storeInterval = max(cfg.storeInterval, 0)
 
+	// 192.168.1.10/24 — та же сеть, что и 192.168.1.0/24: биты хоста
+	// отбрасываются, чтобы в логе подсеть была записана в привычном виде.
+	cfg.trustedSubnet = cfg.trustedSubnet.Masked()
+
 	return cfg, nil
 }
 
@@ -103,6 +118,7 @@ func (f fileConfig) applyTo(cfg *config, fs *flag.FlagSet) {
 	configfile.Apply(fs, "audit-url", &cfg.auditURL, f.AuditURL)
 	configfile.Apply(fs, "pprof-addr", &cfg.pprofAddr, f.PprofAddress)
 	configfile.Apply(fs, "crypto-key", &cfg.cryptoKey, f.CryptoKey)
+	configfile.Apply(fs, "t", &cfg.trustedSubnet, f.TrustedSubnet)
 }
 
 // applyEnv переносит в cfg заданные переменные окружения: они важнее и флагов,
@@ -120,6 +136,7 @@ func applyEnv(cfg *config) error {
 	return errors.Join(
 		envSeconds("STORE_INTERVAL", &cfg.storeInterval),
 		envBool("RESTORE", &cfg.restore),
+		envText("TRUSTED_SUBNET", &cfg.trustedSubnet),
 	)
 }
 
@@ -142,6 +159,21 @@ func envSeconds(name string, dst *time.Duration) error {
 	}
 
 	*dst = time.Duration(v) * time.Second
+
+	return nil
+}
+
+// envText разбирает переменную name методом UnmarshalText значения dst — так
+// же, как flag.TextVar разбирает значение флага.
+func envText(name string, dst encoding.TextUnmarshaler) error {
+	raw, ok := os.LookupEnv(name)
+	if !ok {
+		return nil
+	}
+
+	if err := dst.UnmarshalText([]byte(raw)); err != nil {
+		return fmt.Errorf("некорректное значение %s: %w", name, err)
+	}
 
 	return nil
 }
