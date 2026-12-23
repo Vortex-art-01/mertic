@@ -13,20 +13,24 @@ import (
 	"math"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
 )
 
 // MetricsStorage сохраняет весь пакет разом: и хранилище в памяти, и база
-// применяют его целиком, поэтому частично принятых пакетов не бывает.
-// Указатели на значения в метриках действительны только во время вызова
-// SaveBatch: хранить их хранилищу нельзя.
+// применяют его целиком, поэтому частично принятых пакетов не бывает. Если
+// пакет с идентификатором id уже сохранён, приращения счётчиков из нового не
+// прибавляются; пустой id — идентификатора у пакета нет. Указатели на значения
+// в метриках действительны только во время вызова SaveBatch: хранить их
+// хранилищу нельзя.
 type MetricsStorage interface {
-	SaveBatch(ctx context.Context, metrics []model.Metrics) error
+	SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error
 }
 
 // Auditor узнаёт о принятых метриках; кому он передаст событие, сервису
@@ -60,10 +64,16 @@ func NewMetrics(storage MetricsStorage, auditor Auditor, l *slog.Logger) *Metric
 // [MetricsStorage.SaveBatch], поэтому принимается либо весь, либо никак.
 // Пустой пакет — не ошибка: метод ответит OK, ничего не записав.
 //
+// В метаданных [batchid.MetadataKey] клиент может передать идентификатор
+// пакета. С ним вызов можно безопасно повторить, если ответ не дошёл: на повтор
+// метод тоже ответит OK, но приращения счётчиков второй раз не прибавятся. Без
+// идентификатора повтор не отличить от нового пакета.
+//
 // Коды ответа:
-//   - OK — пакет сохранён;
+//   - OK — пакет сохранён, сейчас или раньше;
 //   - InvalidArgument — в пакете есть метрика без имени, неизвестного типа или
-//     gauge со значением NaN либо ±Inf; в сообщении — номер и имя метрики;
+//     gauge со значением NaN либо ±Inf (в сообщении — номер и имя метрики) или
+//     идентификатор пакета негоден (см. [batchid.Parse]);
 //   - Internal — сбой хранилища, подробности уходят в лог.
 //
 // В protobuf у числа нет признака «не задано», как у отсутствующего поля в
@@ -80,6 +90,13 @@ func NewMetrics(storage MetricsStorage, auditor Auditor, l *slog.Logger) *Metric
 // если аудит включён. Адрес в событии — адрес соединения, а не метаданные
 // x-real-ip: их клиент ставит сам.
 func (s *Metrics) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsRequest) (*pb.UpdateMetricsResponse, error) {
+	id, err := batchid.Parse(metadata.ValueFromIncomingContext(ctx, batchid.MetadataKey))
+	if err != nil {
+		s.log.Warn("batch update rejected", slog.String("reason", err.Error()))
+
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	metrics, err := s.convert(req.GetMetrics())
 	if err != nil {
 		return nil, err
@@ -90,7 +107,7 @@ func (s *Metrics) UpdateMetrics(ctx context.Context, req *pb.UpdateMetricsReques
 		return &pb.UpdateMetricsResponse{}, nil
 	}
 
-	if err := s.storage.SaveBatch(ctx, metrics); err != nil {
+	if err := s.storage.SaveBatch(ctx, id, metrics); err != nil {
 		s.log.Error("batch update failed",
 			slog.Int("count", len(metrics)), slog.Any("error", err))
 

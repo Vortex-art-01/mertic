@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Vortex-art-01/mertic/internal/configfile"
+	"github.com/Vortex-art-01/mertic/internal/seconds"
 )
 
 type config struct {
@@ -42,10 +44,8 @@ type fileConfig struct {
 // окружения.
 func parseFlags() (config, error) {
 	var (
-		cfg            config
-		configPath     string
-		reportInterval int
-		pollInterval   int
+		cfg        config
+		configPath string
 	)
 
 	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
@@ -53,17 +53,23 @@ func parseFlags() (config, error) {
 	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
 	flag.StringVar(&cfg.grpcAddr, "grpc-addr", "",
 		"адрес gRPC-сервера, например localhost:3200 (пустой — отправлять по HTTP на адрес из -a)")
-	flag.IntVar(&reportInterval, "r", 10, "частота отправки метрик на сервер, сек (минимум 1)")
-	flag.IntVar(&pollInterval, "p", 2, "частота опроса метрик из пакета runtime, сек (минимум 1)")
+	// Периоды и из флагов, и из переменных окружения разбирает тип
+	// seconds.Duration: он не даст большому числу секунд переполнить
+	// time.Duration и превратиться в другой период.
+	flag.TextVar((*seconds.Duration)(&cfg.reportInterval), "r", seconds.Duration(10*time.Second),
+		"частота отправки метрик на сервер, `сек` (минимум 1)")
+	flag.TextVar((*seconds.Duration)(&cfg.pollInterval), "p", seconds.Duration(2*time.Second),
+		"частота опроса метрик из пакета runtime, `сек` (минимум 1)")
 	flag.StringVar(&cfg.key, "k", "", "ключ подписи передаваемых данных (пустой — не подписывать)")
 	flag.IntVar(&cfg.rateLimit, "l", 1, "количество одновременно исходящих запросов на сервер (минимум 1)")
 	flag.StringVar(&cfg.cryptoKey, "crypto-key", "",
 		"путь до PEM-файла с открытым ключом RSA сервера (пустой — не шифровать)")
 
-	flag.Parse()
-
-	cfg.reportInterval = time.Duration(reportInterval) * time.Second
-	cfg.pollInterval = time.Duration(pollInterval) * time.Second
+	// На ошибке в аргументах flag.CommandLine сам завершает программу. Сюда
+	// ошибка попадает, только если набор настроен её возвращать, как в тестах.
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		return config{}, err
+	}
 
 	// Как и для любого параметра, переменная окружения CONFIG важнее флага -c.
 	envString("CONFIG", &configPath)
@@ -83,8 +89,8 @@ func parseFlags() (config, error) {
 	envString("CRYPTO_KEY", &cfg.cryptoKey)
 
 	if err := errors.Join(
-		envSeconds("REPORT_INTERVAL", &cfg.reportInterval),
-		envSeconds("POLL_INTERVAL", &cfg.pollInterval),
+		envText("REPORT_INTERVAL", (*seconds.Duration)(&cfg.reportInterval)),
+		envText("POLL_INTERVAL", (*seconds.Duration)(&cfg.pollInterval)),
 		envInt("RATE_LIMIT", &cfg.rateLimit),
 	); err != nil {
 		return config{}, err
@@ -131,19 +137,17 @@ func envInt(name string, dst *int) error {
 	return nil
 }
 
-// envSeconds читает из переменной name целое число секунд.
-func envSeconds(name string, dst *time.Duration) error {
+// envText разбирает переменную name методом UnmarshalText значения dst — так
+// же, как flag.TextVar разбирает значение флага.
+func envText(name string, dst encoding.TextUnmarshaler) error {
 	raw, ok := os.LookupEnv(name)
 	if !ok {
 		return nil
 	}
 
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
+	if err := dst.UnmarshalText([]byte(raw)); err != nil {
 		return fmt.Errorf("некорректное значение %s: %w", name, err)
 	}
-
-	*dst = time.Duration(v) * time.Second
 
 	return nil
 }

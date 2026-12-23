@@ -6,6 +6,18 @@
 // reportInterval собирает пакет и передаёт его воркерам, число которых
 // ограничивает одновременные запросы к серверу. При остановке агент дожидается
 // начатых отправок и отправляет остаток последним пакетом.
+//
+// # Гарантия доставки
+//
+// Пакет доставляется хотя бы один раз (at-least-once): агент повторяет его, пока
+// сервер не ответит, что принял. Сервер мог принять пакет и раньше, но ответ
+// потерялся, поэтому повтор не должен ничего менять. Для gauge это так само по
+// себе, а приращение PollCount повторяется с тем же идентификатором пакета, и
+// сервер прибавляет его один раз (см. пакет batchid). Идентификатор один и у
+// повторов внутри отправки, и у более поздних отчётов, если она не удалась.
+//
+// Гарантия действует, пока агент работает: неподтверждённые приращения он хранит
+// в памяти. Есть у неё и предел на стороне сервера: он помнит идентификатор час.
 package agent
 
 import (
@@ -14,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
 
@@ -24,15 +37,22 @@ const shutdownTimeout = 10 * time.Second
 
 // MetricsSender отправляет пакет метрик на сервер. Его реализуют [Client] и
 // [GRPCClient].
+//
+// Вместе с пакетом SendBatch передаёт его идентификатор id. Приращения счётчиков
+// из пакетов с одним идентификатором сервер прибавляет один раз, поэтому
+// неудавшуюся отправку можно повторить с тем же id, даже если на самом деле она
+// дошла. Пустой id — без идентификатора: каждый повтор прибавится заново.
 type MetricsSender interface {
-	SendBatch(ctx context.Context, metrics []model.Metrics) error
+	SendBatch(ctx context.Context, id string, metrics []model.Metrics) error
 }
 
 var _ MetricsSender = (*Client)(nil)
 
+// batch — пакет метрик. Приращение PollCount лежит в нём дважды: метрикой в
+// metrics и в polls, чтобы вернуть его в коллектор, если отправка не удастся.
 type batch struct {
 	metrics []model.Metrics
-	delta   int64
+	polls   Polls
 }
 
 // Agent опрашивает метрики и отправляет их на сервер по расписанию. Создаётся
@@ -71,16 +91,17 @@ func New(sender MetricsSender, pollInterval, reportInterval time.Duration, rateL
 }
 
 // Run опрашивает и отправляет метрики, пока не отменён ctx. Если пакет так и не
-// удалось отправить, приращение PollCount не теряется: оно уйдёт со следующим
-// пакетом.
+// удалось отправить, приращение PollCount не теряется: оно уйдёт с одним из
+// следующих пакетов под тем же идентификатором. Новые опросы с ним не
+// складываются и уходят отдельно.
 //
 // Отмена ctx останавливает агент штатно: опрос и отчёты прекращаются, а
 // начатые отправки продолжаются — отмена их не прерывает. Когда они
 // закончатся, агент последним пакетом отправляет всё, что накопилось с
-// прошлой отправки: свежие значения и приращения PollCount, в том числе из
-// неудавшихся отправок. На всё это у него десять секунд; что не успело уйти,
-// теряется, оставляя запись в логе. Run возвращается, когда остановятся все
-// горутины агента.
+// прошлой отправки: свежие значения и приращение PollCount. Приращения из
+// неудавшихся отправок уходят перед ним, каждое своим пакетом. На всё это у
+// агента десять секунд; что не успело уйти, теряется, оставляя запись в логе.
+// Run возвращается, когда остановятся все горутины агента.
 func (a *Agent) Run(ctx context.Context) {
 	// Отправки живут дольше ctx: начатые к остановке должны дойти до сервера.
 	// Прерывает их только истёкший shutdownTimeout.
@@ -117,7 +138,7 @@ func (a *Agent) Run(ctx context.Context) {
 	close(batches)
 	workers.Wait()
 
-	// Последний пакет уходит после всех начатых: так свежие значения gauge не
+	// Остаток уходит после всех начатых отправок: так свежие значения gauge не
 	// перезапишутся на сервере старыми, а приращения из неудавшихся отправок
 	// уже вернулись в коллектор.
 	a.flush(sendCtx)
@@ -168,7 +189,7 @@ func (a *Agent) report(ctx context.Context, batches chan<- batch) {
 				// Агент останавливается, и пакет уже не встанет в очередь.
 				// Значения gauge уйдут с последним пакетом, а приращение
 				// возвращается в коллектор, чтобы уйти вместе с ними.
-				a.collector.AddPollCount(b.delta)
+				a.collector.Return(b.polls)
 				return
 			}
 		case <-ctx.Done():
@@ -178,7 +199,7 @@ func (a *Agent) report(ctx context.Context, batches chan<- batch) {
 }
 
 func (a *Agent) collect() batch {
-	gauges, delta := a.collector.Take()
+	gauges, polls := a.collector.Take()
 
 	metrics := make([]model.Metrics, 0, len(gauges)+1)
 
@@ -186,13 +207,13 @@ func (a *Agent) collect() batch {
 		metrics = append(metrics, model.Metrics{ID: name, MType: model.Gauge, Value: &value})
 	}
 
-	if delta != 0 {
+	if polls.Count != 0 {
 		metrics = append(metrics, model.Metrics{
-			ID: pollCountMetric, MType: model.Counter, Delta: &delta,
+			ID: pollCountMetric, MType: model.Counter, Delta: &polls.Count,
 		})
 	}
 
-	return batch{metrics: metrics, delta: delta}
+	return batch{metrics: metrics, polls: polls}
 }
 
 func (a *Agent) send(ctx context.Context, b batch) {
@@ -200,35 +221,56 @@ func (a *Agent) send(ctx context.Context, b batch) {
 		return
 	}
 
-	if err := a.sender.SendBatch(ctx, b.metrics); err != nil {
+	if err := a.deliver(ctx, b); err != nil {
 		a.log.Error("failed to send metrics",
 			slog.Int("count", len(b.metrics)), slog.Any("error", err))
-
-		a.collector.AddPollCount(b.delta)
 	}
 }
 
-// flush отправляет при остановке всё, что накопилось с прошлой отправки.
-// Следующего пакета не будет, поэтому неудача здесь означает потерю: в лог
-// уходит, сколько опросов PollCount не дошло до сервера.
+// deliver отправляет пакет. Если отправка не удалась, приращение PollCount
+// возвращается в коллектор вместе с идентификатором, под которым сервер мог его
+// принять, и один из следующих пакетов повторит его под тем же.
+func (a *Agent) deliver(ctx context.Context, b batch) error {
+	// Приращение получает идентификатор перед первой отправкой, а не раньше: пока
+	// его не отправляли, сервер о нём не знает, и его можно сложить с новыми
+	// опросами. Без приращения идентификатор не нужен: gauge не накапливаются.
+	if b.polls.BatchID == "" && b.polls.Count != 0 {
+		b.polls.BatchID = batchid.New()
+	}
+
+	if err := a.sender.SendBatch(ctx, b.polls.BatchID, b.metrics); err != nil {
+		a.collector.Return(b.polls)
+		return err
+	}
+
+	return nil
+}
+
+// flush отправляет при остановке всё, что накопилось с прошлой отправки. Обычно
+// это один пакет, но у каждого приращения из неудавшихся отправок свой
+// идентификатор, поэтому они уходят отдельными. Следующих отчётов не будет, и
+// неудача здесь означает потерю: в лог уходит, сколько опросов PollCount сервер
+// так и не подтвердил.
 func (a *Agent) flush(ctx context.Context) {
-	b := a.collect()
-	if len(b.metrics) == 0 {
-		return
+	for {
+		b := a.collect()
+		if len(b.metrics) == 0 {
+			return
+		}
+
+		if err := a.deliver(ctx, b); err != nil {
+			a.log.Error("failed to send remaining metrics, they are lost",
+				slog.Int("count", len(b.metrics)), slog.Int64("poll_count", a.collector.Undelivered()),
+				slog.Any("error", err))
+
+			return
+		}
+
+		a.log.Info("remaining metrics sent",
+			slog.Int("count", len(b.metrics)), slog.Int64("poll_count", b.polls.Count))
+
+		if a.collector.Undelivered() == 0 {
+			return
+		}
 	}
-
-	if err := a.sender.SendBatch(ctx, b.metrics); err != nil {
-		a.log.Error("failed to send remaining metrics, they are lost",
-			slog.Int("count", len(b.metrics)), slog.Int64("poll_count", b.delta),
-			slog.Any("error", err))
-
-		// Коллектор по-прежнему знает, сколько опросов не дошло, — на случай,
-		// если агент запустят снова.
-		a.collector.AddPollCount(b.delta)
-
-		return
-	}
-
-	a.log.Info("remaining metrics sent",
-		slog.Int("count", len(b.metrics)), slog.Int64("poll_count", b.delta))
 }

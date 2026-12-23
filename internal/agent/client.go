@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/gzippool"
 	"github.com/Vortex-art-01/mertic/internal/hash"
@@ -24,7 +25,9 @@ import (
 // подпись HMAC-SHA256 от исходного, несжатого тела. В заголовке X-Real-IP
 // клиент передаёт IP-адрес, с которого уходит запрос: по нему сервер проверяет
 // доверенную подсеть. Отправку, которая не дошла до сервера или получила в
-// ответ 429 или 5xx, клиент повторяет с паузами 1s, 3s, 5s.
+// ответ 429 или 5xx, клиент повторяет с паузами 1s, 3s, 5s. Заголовок
+// [batchid.Header] с идентификатором пакета у всех попыток один, и по нему
+// сервер узнаёт повтор пакета, который уже сохранил.
 type Client struct {
 	baseURL    string
 	key        string
@@ -46,11 +49,14 @@ func NewClient(baseURL, key string, publicKey *rsa.PublicKey) *Client {
 	}
 }
 
-// SendBatch отправляет метрики одним запросом POST /updates/; пустой пакет не
-// отправляется. Если сервер так и не принял пакет, ошибка содержит
-// [*TransportError], когда сервер недоступен, или [*StatusError], когда он
-// ответил не 200; достать их можно через errors.As.
-func (c *Client) SendBatch(ctx context.Context, metrics []model.Metrics) error {
+// SendBatch отправляет метрики одним запросом POST /updates/ с идентификатором
+// пакета id; пустой пакет не отправляется. Если сервер так и не принял пакет,
+// ошибка содержит [*TransportError], когда сервер недоступен, или
+// [*StatusError], когда он ответил не 200; достать их можно через errors.As.
+//
+// Ошибка не значит, что сервер пакета не сохранил: мог потеряться только ответ.
+// Поэтому повторять отправку нужно с тем же id.
+func (c *Client) SendBatch(ctx context.Context, id string, metrics []model.Metrics) error {
 	if len(metrics) == 0 {
 		return nil
 	}
@@ -60,7 +66,7 @@ func (c *Client) SendBatch(ctx context.Context, metrics []model.Metrics) error {
 		return fmt.Errorf("marshal batch of %d: %w", len(metrics), err)
 	}
 
-	if err := c.post(ctx, "/updates/", body); err != nil {
+	if err := c.post(ctx, "/updates/", id, body); err != nil {
 		return fmt.Errorf("send batch of %d: %w", len(metrics), err)
 	}
 
@@ -84,7 +90,7 @@ func gzipped(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (c *Client) post(ctx context.Context, path string, body []byte) error {
+func (c *Client) post(ctx context.Context, path, id string, body []byte) error {
 	var sign string
 	if c.key != "" {
 		sign = hash.Sign(body, c.key)
@@ -105,11 +111,11 @@ func (c *Client) post(ctx context.Context, path string, body []byte) error {
 	}
 
 	return retry.DoWith(ctx, c.delays, retriable, func() error {
-		return c.do(ctx, path, payload, sign)
+		return c.do(ctx, path, id, payload, sign)
 	})
 }
 
-func (c *Client) do(ctx context.Context, path string, body []byte, sign string) error {
+func (c *Client) do(ctx context.Context, path, id string, body []byte, sign string) error {
 	url := c.baseURL + path
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
@@ -119,6 +125,10 @@ func (c *Client) do(ctx context.Context, path string, body []byte, sign string) 
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
+
+	if id != "" {
+		req.Header.Set(batchid.Header, id)
+	}
 
 	if c.publicKey != nil {
 		req.Header.Set(crypto.Header, crypto.Scheme)

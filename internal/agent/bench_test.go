@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
 
@@ -103,7 +104,7 @@ func BenchmarkClientSendBatch(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := client.SendBatch(ctx, metrics); err != nil {
+		if err := client.SendBatch(ctx, batchid.New(), metrics); err != nil {
 			b.Fatal(err)
 		}
 	}

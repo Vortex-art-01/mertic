@@ -67,7 +67,7 @@ func TestRouterTrustedSubnet(t *testing.T) {
 			value := 1.5
 			batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-			err := agent.NewClient(ts.URL, "", nil).SendBatch(t.Context(), batch)
+			err := agent.NewClient(ts.URL, "", nil).SendBatch(t.Context(), "", batch)
 			_, saved, _ := repo.GetGauge(t.Context(), "Alloc")
 
 			if tt.wantCode == 0 {

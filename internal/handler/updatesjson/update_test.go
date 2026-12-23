@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
 
@@ -32,6 +33,7 @@ func (m *mockAuditor) Notify(event audit.Event) {
 type mockStorage struct {
 	gauges   map[string]float64
 	counters map[string]int64
+	ids      []string // идентификаторы сохранённых пакетов
 	calls    int
 	err      error
 }
@@ -43,12 +45,13 @@ func newMockStorage() *mockStorage {
 	}
 }
 
-func (m *mockStorage) SaveBatch(_ context.Context, metrics []model.Metrics) error {
+func (m *mockStorage) SaveBatch(_ context.Context, id string, metrics []model.Metrics) error {
 	if m.err != nil {
 		return m.err
 	}
 
 	m.calls++
+	m.ids = append(m.ids, id)
 
 	for _, metric := range metrics {
 		switch metric.MType {
@@ -63,7 +66,8 @@ func (m *mockStorage) SaveBatch(_ context.Context, metrics []model.Metrics) erro
 }
 
 // do выполняет запрос и возвращает ответ вместе с тем, что хендлер написал в лог.
-func do(t *testing.T, storage MetricsStorage, body string) (*http.Response, string) {
+// Идентификаторы batchIDs передаются в заголовках X-Batch-Id.
+func do(t *testing.T, storage MetricsStorage, body string, batchIDs ...string) (*http.Response, string) {
 	t.Helper()
 
 	var logs bytes.Buffer
@@ -71,6 +75,10 @@ func do(t *testing.T, storage MetricsStorage, body string) (*http.Response, stri
 
 	req := httptest.NewRequest(http.MethodPost, "/updates/", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+
+	for _, id := range batchIDs {
+		req.Header.Add(batchid.Header, id)
+	}
 
 	w := httptest.NewRecorder()
 	New(storage, &mockAuditor{}, l)(w, req)
@@ -125,6 +133,61 @@ func TestNewAccumulatesRepeatedCounter(t *testing.T) {
 	}
 	if got := storage.counters["PollCount"]; got != 7 {
 		t.Errorf("PollCount = %d, want 7", got)
+	}
+}
+
+// Повтор распознаёт хранилище, а хендлер передаёт ему идентификатор из заголовка.
+// Без заголовка — старый агент или curl — пакет принимается как раньше.
+func TestNewPassesBatchID(t *testing.T) {
+	storage := newMockStorage()
+
+	const body = `[{"id":"PollCount","type":"counter","delta":3}]`
+
+	for _, batchIDs := range [][]string{{"batch-1"}, nil} {
+		res, logs := do(t, storage, body, batchIDs...)
+		res.Body.Close()
+
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("batch ids %q: status = %d, want %d", batchIDs, res.StatusCode, http.StatusOK)
+		}
+		if logs != "" {
+			t.Errorf("batch ids %q: successful update must not log, got:\n%s", batchIDs, logs)
+		}
+	}
+
+	if want := []string{"batch-1", ""}; !slices.Equal(storage.ids, want) {
+		t.Errorf("storage got batch ids %q, want %q", storage.ids, want)
+	}
+}
+
+// Клиент с негодным идентификатором рассчитывает на защиту от повторов, но
+// сервер не смог бы её дать. Поэтому такой пакет отклоняется, а не сохраняется
+// без идентификатора.
+func TestNewRejectsInvalidBatchID(t *testing.T) {
+	for name, batchIDs := range map[string][]string{
+		"пустой": {""},
+		"недопустимые символы": {"batch 1"},
+		"слишком длинный":      {strings.Repeat("a", 65)},
+		"два заголовка":        {"batch-1", "batch-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			storage := newMockStorage()
+
+			res, logs := do(t, storage, `[{"id":"PollCount","type":"counter","delta":3}]`, batchIDs...)
+			defer res.Body.Close()
+
+			if res.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %d, want %d", res.StatusCode, http.StatusBadRequest)
+			}
+			if storage.calls != 0 {
+				t.Errorf("rejected batch must not reach storage, got %d calls", storage.calls)
+			}
+			for _, want := range []string{"batch update rejected", "batch id"} {
+				if !strings.Contains(logs, want) {
+					t.Errorf("log must contain %q, got:\n%s", want, logs)
+				}
+			}
+		})
 	}
 }
 

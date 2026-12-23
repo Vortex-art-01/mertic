@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -15,13 +16,30 @@ import (
 
 const pollCountMetric = "PollCount"
 
+// Polls — приращение PollCount, которое уходит на сервер одним пакетом.
+type Polls struct {
+	// Count — сколько опросов в приращении.
+	Count int64
+
+	// BatchID — идентификатор пакета, с которым приращение уже отправляли; пустой,
+	// если отправок ещё не было. Неудачная отправка могла и дойти до сервера,
+	// просто без ответа. Поэтому приращение повторяют с тем же идентификатором и
+	// в том же размере: по нему сервер узнает повтор.
+	BatchID string
+}
+
 // Collector накапливает метрики между отправками: последние значения gauge и
-// число опросов с прошлой отправки — PollCount. Методы можно вызывать из
-// нескольких горутин.
+// число опросов, о которых сервер ещё не знает, — PollCount. Методы можно
+// вызывать из нескольких горутин.
 type Collector struct {
-	mu        sync.Mutex
-	gauges    map[string]float64
+	mu     sync.Mutex
+	gauges map[string]float64
+
+	// pollCount — опросы, которые ещё не отправляли.
 	pollCount int64
+
+	// unconfirmed — приращения, которые отправляли, но сервер не подтвердил.
+	unconfirmed []Polls
 }
 
 // NewCollector возвращает пустой Collector.
@@ -103,27 +121,61 @@ func cpuUtilizationMetric(core int) string {
 	return "CPUutilization" + strconv.Itoa(core)
 }
 
-// Take возвращает копию собранных gauge и число опросов с прошлого вызова Take,
-// обнуляя его. Сами gauge остаются: до следующего опроса они уходят на сервер с
+// Take возвращает копию собранных gauge и приращение PollCount для очередного
+// пакета. Сами gauge остаются: до следующего опроса они уходят на сервер с
 // прежними значениями.
-func (c *Collector) Take() (map[string]float64, int64) {
+//
+// Сначала Take отдаёт приращения, которые сервер не подтвердил, — по одному за
+// вызов и такими же, какими их отправляли. Новые опросы копятся, пока такие
+// приращения не закончатся. Поэтому, сколько бы сервер ни был недоступен, с
+// каждым отчётом неподтверждённых приращений не прибавляется: их число зависит
+// только от того, сколько отправок идёт одновременно.
+func (c *Collector) Take() (map[string]float64, Polls) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	gauges := make(map[string]float64, len(c.gauges))
 	maps.Copy(gauges, c.gauges)
 
-	delta := c.pollCount
+	if len(c.unconfirmed) > 0 {
+		polls := c.unconfirmed[0]
+		c.unconfirmed = slices.Delete(c.unconfirmed, 0, 1)
+
+		return gauges, polls
+	}
+
+	polls := Polls{Count: c.pollCount}
 	c.pollCount = 0
 
-	return gauges, delta
+	return gauges, polls
 }
 
-// AddPollCount возвращает к счётчику опросов delta, полученную из Take, если
-// пакет с ней не удалось отправить.
-func (c *Collector) AddPollCount(delta int64) {
+// Return возвращает приращение, полученное из Take, если сервер его не
+// подтвердил. Приращение, которое так и не отправляли, складывается с новыми
+// опросами, а отправленное остаётся отдельным, со своим идентификатором.
+func (c *Collector) Return(polls Polls) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.pollCount += delta
+	if polls.BatchID == "" {
+		c.pollCount += polls.Count
+		return
+	}
+
+	c.unconfirmed = append(c.unconfirmed, polls)
+}
+
+// Undelivered возвращает число опросов, которых сервер ещё не подтвердил:
+// и новых, и из неудавшихся отправок. Приращения в пакетах, которые прямо сейчас
+// отправляются, в него не входят.
+func (c *Collector) Undelivered() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	total := c.pollCount
+	for _, polls := range c.unconfirmed {
+		total += polls.Count
+	}
+
+	return total
 }

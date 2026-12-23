@@ -99,7 +99,7 @@ func sendHTTP(t *testing.T, ln net.Listener, addr string) delivery {
 	srv.Start()
 	defer srv.Close()
 
-	if err := agent.NewClient("http://"+addr, "", nil).SendBatch(t.Context(), batch()); err != nil {
+	if err := agent.NewClient("http://"+addr, "", nil).SendBatch(t.Context(), "", batch()); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -124,7 +124,7 @@ func sendGRPC(t *testing.T, ln net.Listener, addr string) delivery {
 	}
 	defer client.Close()
 
-	if err := client.SendBatch(t.Context(), batch()); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch()); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 

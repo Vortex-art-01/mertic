@@ -10,10 +10,12 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/grpcserver"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
 	"github.com/Vortex-art-01/mertic/internal/repository"
@@ -66,6 +68,34 @@ func ExampleNewMetrics() {
 	// OK
 	// Alloc = 1024
 	// PollCount = 3
+}
+
+// Агент не получил ответ и повторил вызов с тем же идентификатором пакета в
+// метаданных. Сервис снова отвечает OK, но приращение PollCount второй раз не
+// прибавляет. Здесь метод вызывается напрямую, поэтому метаданные сразу
+// входящие; клиент добавляет их через metadata.AppendToOutgoingContext.
+func ExampleMetrics_UpdateMetrics_repeated() {
+	l := slog.New(slog.DiscardHandler)
+	storage := repository.NewMemStorage()
+
+	auditor := audit.NewSubject(l)
+	defer auditor.Close()
+
+	service := grpcserver.NewMetrics(storage, auditor, l)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(batchid.MetadataKey, batchid.New()))
+
+	for range 2 {
+		_, err := service.UpdateMetrics(ctx, &pb.UpdateMetricsRequest{
+			Metrics: []*pb.Metric{{Id: "PollCount", Type: pb.Metric_COUNTER, Delta: 5}},
+		})
+
+		pollCount, _, _ := storage.GetCounter(ctx, "PollCount")
+		fmt.Println(status.Code(err), "PollCount =", pollCount)
+	}
+
+	// Output:
+	// OK PollCount = 5
+	// OK PollCount = 5
 }
 
 // Пакет проверяется целиком до записи: одна негодная метрика отклоняет весь

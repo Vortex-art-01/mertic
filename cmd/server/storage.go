@@ -11,7 +11,7 @@ import (
 type metricsStorage interface {
 	SaveGauge(ctx context.Context, name string, value float64) error
 	AddCounter(ctx context.Context, name string, value int64) error
-	SaveBatch(ctx context.Context, metrics []model.Metrics) error
+	SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error
 	GetGauge(ctx context.Context, name string) (float64, bool, error)
 	GetCounter(ctx context.Context, name string) (int64, bool, error)
 	Gauges(ctx context.Context) (map[string]float64, error)

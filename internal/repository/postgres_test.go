@@ -3,12 +3,15 @@ package repository_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/database"
 	"github.com/Vortex-art-01/mertic/internal/model"
 	"github.com/Vortex-art-01/mertic/internal/repository"
@@ -51,6 +54,22 @@ func uniqueName(t *testing.T, pool *pgxpool.Pool, table string) string {
 	})
 
 	return name
+}
+
+// uniqueBatchID возвращает идентификатор пакета, которого в базе ещё не было, и
+// удаляет его после теста.
+func uniqueBatchID(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+
+	id := batchid.New()
+
+	t.Cleanup(func() {
+		if _, err := pool.Exec(context.Background(), `DELETE FROM applied_batches WHERE id = $1`, id); err != nil {
+			t.Errorf("failed to clean up batch %s: %v", id, err)
+		}
+	})
+
+	return id
 }
 
 func TestPostgresKeepsLastGauge(t *testing.T) {
@@ -150,7 +169,7 @@ func TestPostgresSaveBatch(t *testing.T) {
 		{ID: counterName, MType: model.Counter, Delta: &delta},
 	}
 
-	if err := storage.SaveBatch(t.Context(), batch); err != nil {
+	if err := storage.SaveBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SaveBatch() error = %v", err)
 	}
 
@@ -178,7 +197,7 @@ func TestPostgresSaveBatchWithRepeatedNames(t *testing.T) {
 		{ID: counterName, MType: model.Counter, Delta: &two},
 	}
 
-	if err := storage.SaveBatch(t.Context(), batch); err != nil {
+	if err := storage.SaveBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SaveBatch() error = %v", err)
 	}
 
@@ -195,7 +214,99 @@ func TestPostgresSaveBatchWithRepeatedNames(t *testing.T) {
 func TestPostgresSaveEmptyBatch(t *testing.T) {
 	storage, _ := newPostgres(t)
 
-	if err := storage.SaveBatch(t.Context(), nil); err != nil {
+	if err := storage.SaveBatch(t.Context(), "", nil); err != nil {
 		t.Errorf("SaveBatch() error = %v, want nil", err)
+	}
+}
+
+func TestPostgresSaveBatchSkipsRepeatedIncrements(t *testing.T) {
+	storage, pool := newPostgres(t)
+
+	checkRepeatedBatches(t, storage,
+		uniqueName(t, pool, "gauges"), uniqueName(t, pool, "counters"),
+		uniqueBatchID(t, pool), uniqueBatchID(t, pool))
+}
+
+// Повтор может прийти, пока транзакция с самим пакетом ещё не зафиксирована: он
+// ждёт её и только потом решает, прибавлять ли приращения.
+func TestPostgresSaveBatchConcurrentRepeats(t *testing.T) {
+	storage, pool := newPostgres(t)
+	gaugeName := uniqueName(t, pool, "gauges")
+	counterName := uniqueName(t, pool, "counters")
+	id := uniqueBatchID(t, pool)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			value, delta := 1.0, int64(3)
+			err := storage.SaveBatch(t.Context(), id, []model.Metrics{
+				{ID: gaugeName, MType: model.Gauge, Value: &value},
+				{ID: counterName, MType: model.Counter, Delta: &delta},
+			})
+			if err != nil {
+				t.Errorf("SaveBatch() error = %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	checkCounter(t, storage, counterName, 3)
+}
+
+// Если пакет не сохранился, не остаётся и его идентификатора: иначе повтор
+// приняли бы за уже сохранённый, и приращение потерялось бы.
+func TestPostgresFailedBatchCanBeRepeated(t *testing.T) {
+	storage, pool := newPostgres(t)
+	gaugeName := uniqueName(t, pool, "gauges")
+	counterName := uniqueName(t, pool, "counters")
+	id := uniqueBatchID(t, pool)
+
+	if err := storage.AddCounter(t.Context(), counterName, math.MaxInt64); err != nil {
+		t.Fatalf("AddCounter() error = %v", err)
+	}
+
+	// Сумма не помещается в bigint, и транзакция откатывается.
+	value, delta := 1.0, int64(1)
+	err := storage.SaveBatch(t.Context(), id, []model.Metrics{
+		{ID: gaugeName, MType: model.Gauge, Value: &value},
+		{ID: counterName, MType: model.Counter, Delta: &delta},
+	})
+	if err == nil {
+		t.Fatal("SaveBatch() error = nil, want an error for an overflowing counter")
+	}
+
+	saveBatch(t, storage, id, gaugeName, value, counterName, -1)
+	checkCounter(t, storage, counterName, math.MaxInt64-1)
+}
+
+// Идентификаторы старше часа удаляются вместе с записью нового, иначе таблица
+// росла бы без предела.
+func TestPostgresForgetsBatchAfterHour(t *testing.T) {
+	storage, pool := newPostgres(t)
+	gaugeName := uniqueName(t, pool, "gauges")
+	counterName := uniqueName(t, pool, "counters")
+
+	old, recent := uniqueBatchID(t, pool), uniqueBatchID(t, pool)
+
+	for id, minutes := range map[string]int{old: 61, recent: 59} {
+		const insert = `INSERT INTO applied_batches (id, applied_at) VALUES ($1, now() - make_interval(mins => $2))`
+
+		if _, err := pool.Exec(t.Context(), insert, id, minutes); err != nil {
+			t.Fatalf("failed to insert batch %s: %v", id, err)
+		}
+	}
+
+	saveBatch(t, storage, uniqueBatchID(t, pool), gaugeName, 1, counterName, 1)
+
+	for id, want := range map[string]bool{old: false, recent: true} {
+		var got bool
+
+		err := pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM applied_batches WHERE id = $1)`, id).Scan(&got)
+		if err != nil {
+			t.Fatalf("failed to look for batch %s: %v", id, err)
+		}
+		if got != want {
+			t.Errorf("batch %s is kept: %t, want %t", id, got, want)
+		}
 	}
 }

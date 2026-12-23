@@ -1,5 +1,14 @@
 // Package dump сохраняет значения метрик в файл и восстанавливает их
 // при старте сервера.
+//
+// Файл — массив JSON. Кроме метрик в нём лежат идентификаторы недавних пакетов
+// (см. пакет batchid), чтобы сервер узнал повтор и после перезапуска:
+//
+//	[
+//	  {"id":"Alloc","type":"gauge","value":1024.5},
+//	  {"id":"PollCount","type":"counter","delta":5},
+//	  {"id":"4QHZ7K2M5XWJ3N6T4R5VBCDFGA","type":"batch","applied_at":"2026-12-23T12:00:00Z"}
+//	]
 package dump
 
 import (
@@ -18,6 +27,19 @@ import (
 
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
+
+// batchType — тип записи с идентификатором пакета. Остальные записи — метрики.
+const batchType = "batch"
+
+// record — запись дампа: метрика или идентификатор пакета, приращения которого
+// уже вошли в счётчики.
+type record struct {
+	model.Metrics
+
+	// AppliedAt — когда сохранён пакет, а у метрики nil. Указатель, а не omitzero:
+	// тот копировал бы время в кучу у каждой записи.
+	AppliedAt *time.Time `json:"applied_at,omitempty"`
+}
 
 // File — файл дампа: в него сохраняются все метрики хранилища, из него они
 // восстанавливаются при старте. Запись атомарная: дамп пишется во временный файл
@@ -78,12 +100,12 @@ func (f *File) save(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	metrics, err := f.snapshot(ctx)
+	records, err := f.snapshot(ctx)
 	if err != nil {
 		return err
 	}
 
-	data, err := json.MarshalIndent(metrics, "", "  ")
+	data, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode metrics: %w", err)
 	}
@@ -145,35 +167,42 @@ func (f *File) load(ctx context.Context) error {
 		return nil
 	}
 
-	var metrics []model.Metrics
-	if err := json.Unmarshal(data, &metrics); err != nil {
+	var records []record
+	if err := json.Unmarshal(data, &records); err != nil {
 		return fmt.Errorf("decode %s: %w", f.path, err)
 	}
 
-	for _, m := range metrics {
+	batches := 0
+
+	for _, r := range records {
 		var err error
 
-		switch m.MType {
+		switch r.MType {
 		case model.Gauge:
-			if m.Value != nil {
-				err = f.storage.SaveGauge(ctx, m.ID, *m.Value)
+			if r.Value != nil {
+				err = f.storage.SaveGauge(ctx, r.ID, *r.Value)
 			}
 		case model.Counter:
-			if m.Delta != nil {
-				err = f.storage.SetCounter(ctx, m.ID, *m.Delta)
+			if r.Delta != nil {
+				err = f.storage.SetCounter(ctx, r.ID, *r.Delta)
+			}
+		case batchType:
+			batches++
+			if r.AppliedAt != nil {
+				err = f.storage.RestoreBatch(ctx, model.AppliedBatch{ID: r.ID, AppliedAt: *r.AppliedAt})
 			}
 		default:
 			f.l.Warn("skipping metric of unknown type",
-				slog.String("metric", m.ID), slog.String("type", m.MType))
+				slog.String("metric", r.ID), slog.String("type", r.MType))
 		}
 
 		if err != nil {
-			return fmt.Errorf("restore %s: %w", m.ID, err)
+			return fmt.Errorf("restore %s: %w", r.ID, err)
 		}
 	}
 
 	f.l.Info("metrics restored",
-		slog.String("file", f.path), slog.Int("count", len(metrics)))
+		slog.String("file", f.path), slog.Int("count", len(records)-batches), slog.Int("batches", batches))
 
 	return nil
 }
@@ -194,30 +223,38 @@ func (f *File) run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-func (f *File) snapshot(ctx context.Context) ([]model.Metrics, error) {
-	gauges, err := f.storage.Gauges(ctx)
+func (f *File) snapshot(ctx context.Context) ([]record, error) {
+	s, err := f.storage.Snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	counters, err := f.storage.Counters(ctx)
-	if err != nil {
-		return nil, err
+	records := make([]record, 0, len(s.Gauges)+len(s.Counters)+len(s.Batches))
+
+	values := make([]float64, 0, len(s.Gauges))
+	deltas := make([]int64, 0, len(s.Counters))
+	times := make([]time.Time, 0, len(s.Batches))
+
+	for _, name := range slices.Sorted(maps.Keys(s.Gauges)) {
+		values = append(values, s.Gauges[name])
+		records = append(records, record{
+			Metrics: model.Metrics{ID: name, MType: model.Gauge, Value: &values[len(values)-1]},
+		})
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Counters)) {
+		deltas = append(deltas, s.Counters[name])
+		records = append(records, record{
+			Metrics: model.Metrics{ID: name, MType: model.Counter, Delta: &deltas[len(deltas)-1]},
+		})
+	}
+	for _, batch := range s.Batches {
+		// Доли секунды и часовой пояс только удлинили бы дамп.
+		times = append(times, batch.AppliedAt.UTC().Truncate(time.Second))
+		records = append(records, record{
+			Metrics:   model.Metrics{ID: batch.ID, MType: batchType},
+			AppliedAt: &times[len(times)-1],
+		})
 	}
 
-	metrics := make([]model.Metrics, 0, len(gauges)+len(counters))
-
-	values := make([]float64, 0, len(gauges))
-	deltas := make([]int64, 0, len(counters))
-
-	for _, name := range slices.Sorted(maps.Keys(gauges)) {
-		values = append(values, gauges[name])
-		metrics = append(metrics, model.Metrics{ID: name, MType: model.Gauge, Value: &values[len(values)-1]})
-	}
-	for _, name := range slices.Sorted(maps.Keys(counters)) {
-		deltas = append(deltas, counters[name])
-		metrics = append(metrics, model.Metrics{ID: name, MType: model.Counter, Delta: &deltas[len(deltas)-1]})
-	}
-
-	return metrics, nil
+	return records, nil
 }

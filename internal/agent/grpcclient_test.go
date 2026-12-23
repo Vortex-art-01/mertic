@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
 	"github.com/Vortex-art-01/mertic/internal/realip"
@@ -25,6 +26,7 @@ import (
 type recordedCall struct {
 	metrics []*pb.Metric
 	realIP  []string // значения метаданных x-real-ip
+	batchID []string // значения метаданных x-batch-id
 	peer    string   // адрес соединения, host:port
 }
 
@@ -45,6 +47,7 @@ func (s *metricsServer) UpdateMetrics(ctx context.Context, req *pb.UpdateMetrics
 	call := recordedCall{
 		metrics: req.GetMetrics(),
 		realIP:  metadata.ValueFromIncomingContext(ctx, realip.MetadataKey),
+		batchID: metadata.ValueFromIncomingContext(ctx, batchid.MetadataKey),
 	}
 	if p, ok := peer.FromContext(ctx); ok {
 		call.peer = p.Addr.String()
@@ -118,7 +121,7 @@ func TestGRPCClientSendBatch(t *testing.T) {
 		{ID: "PollCount", MType: model.Counter, Delta: &delta},
 	}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -147,7 +150,7 @@ func TestGRPCClientSendsRealIP(t *testing.T) {
 	srv := &metricsServer{}
 	client := newGRPCTestServer(t, srv)
 
-	if err := client.SendBatch(t.Context(), gaugeBatch()); err != nil {
+	if err := client.SendBatch(t.Context(), "", gaugeBatch()); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -171,7 +174,7 @@ func TestGRPCClientReusesConnection(t *testing.T) {
 	client := newGRPCTestServer(t, srv)
 
 	for range 3 {
-		if err := client.SendBatch(t.Context(), gaugeBatch()); err != nil {
+		if err := client.SendBatch(t.Context(), "", gaugeBatch()); err != nil {
 			t.Fatalf("SendBatch: %v", err)
 		}
 	}
@@ -193,7 +196,7 @@ func TestGRPCClientSendBatchSkipsEmpty(t *testing.T) {
 	client := newGRPCTestServer(t, srv)
 
 	for _, batch := range [][]model.Metrics{nil, {}} {
-		if err := client.SendBatch(t.Context(), batch); err != nil {
+		if err := client.SendBatch(t.Context(), "", batch); err != nil {
 			t.Fatalf("SendBatch(%v): %v", batch, err)
 		}
 	}
@@ -249,7 +252,7 @@ func TestGRPCClientRejectsInvalidBatch(t *testing.T) {
 			// Правильная метрика рядом с негодной пакет не спасает.
 			batch := append(gaugeBatch(), tt.metric)
 
-			err := client.SendBatch(t.Context(), batch)
+			err := client.SendBatch(t.Context(), "", batch)
 			if err == nil {
 				t.Fatal("expected error for invalid batch, got nil")
 			}
@@ -268,13 +271,45 @@ func TestGRPCClientRetriesUntilServerRecovers(t *testing.T) {
 	srv := &metricsServer{failures: 2, code: codes.Unavailable}
 	client := newGRPCTestServer(t, srv)
 
-	if err := client.SendBatch(t.Context(), gaugeBatch()); err != nil {
+	if err := client.SendBatch(t.Context(), "", gaugeBatch()); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
 	// Две неудачи и успех с третьей попытки.
 	if calls := srv.recorded(); len(calls) != 3 {
 		t.Errorf("server got %d calls, want 3", len(calls))
+	}
+}
+
+// Идентификатор пакета у всех попыток один: по нему сервер узнаёт повтор. Без
+// идентификатора нет и метаданных.
+func TestGRPCClientRepeatsBatchID(t *testing.T) {
+	for _, id := range []string{"batch-1", ""} {
+		t.Run("id="+id, func(t *testing.T) {
+			srv := &metricsServer{failures: 2, code: codes.Unavailable}
+
+			if err := newGRPCTestServer(t, srv).SendBatch(t.Context(), id, gaugeBatch()); err != nil {
+				t.Fatalf("SendBatch: %v", err)
+			}
+
+			var want []string
+			if id != "" {
+				want = []string{id}
+			}
+
+			calls := srv.recorded()
+			if len(calls) != 3 {
+				t.Fatalf("server got %d calls, want 3", len(calls))
+			}
+			for i, call := range calls {
+				if !slices.Equal(call.batchID, want) {
+					t.Errorf("attempt %d: %s = %q, want %q", i+1, batchid.MetadataKey, call.batchID, want)
+				}
+				if len(call.realIP) != 1 {
+					t.Errorf("attempt %d: %s = %q, want one address", i+1, realip.MetadataKey, call.realIP)
+				}
+			}
+		})
 	}
 }
 
@@ -287,7 +322,7 @@ func TestGRPCClientGivesUpAfterThreeRetries(t *testing.T) {
 			srv := &metricsServer{failures: 100, code: code}
 			client := newGRPCTestServer(t, srv)
 
-			err := client.SendBatch(t.Context(), gaugeBatch())
+			err := client.SendBatch(t.Context(), "", gaugeBatch())
 			if got := status.Code(err); got != code {
 				t.Errorf("error = %v, want code %s", err, code)
 			}
@@ -311,7 +346,7 @@ func TestGRPCClientDoesNotRetryRefusal(t *testing.T) {
 			srv := &metricsServer{failures: 100, code: code}
 			client := newGRPCTestServer(t, srv)
 
-			err := client.SendBatch(t.Context(), gaugeBatch())
+			err := client.SendBatch(t.Context(), "", gaugeBatch())
 			if got := status.Code(err); got != code {
 				t.Errorf("error = %v, want code %s", err, code)
 			}
@@ -328,7 +363,7 @@ func TestGRPCClientDoesNotRetryRefusal(t *testing.T) {
 func TestGRPCClientRetriesUnreachableServer(t *testing.T) {
 	client := newGRPCTestClient(t, "127.0.0.1:1") // заведомо недоступный адрес
 
-	err := client.SendBatch(t.Context(), gaugeBatch())
+	err := client.SendBatch(t.Context(), "", gaugeBatch())
 	if got := status.Code(err); got != codes.Unavailable {
 		t.Errorf("error = %v, want code %s", err, codes.Unavailable)
 	}
@@ -343,7 +378,7 @@ func TestGRPCClientStopsRetryingOnCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err := client.SendBatch(ctx, gaugeBatch()); err == nil {
+	if err := client.SendBatch(ctx, "", gaugeBatch()); err == nil {
 		t.Fatal("expected error on canceled context, got nil")
 	}
 
@@ -363,7 +398,7 @@ func TestGRPCClientSendAfterClose(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	err := client.SendBatch(t.Context(), gaugeBatch())
+	err := client.SendBatch(t.Context(), "", gaugeBatch())
 	if got := status.Code(err); got != codes.Canceled {
 		t.Errorf("error = %v, want code %s", err, codes.Canceled)
 	}

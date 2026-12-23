@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Vortex-art-01/mertic/internal/seconds"
 )
 
 // agentEnv — переменные окружения, которые читает агент. На время разбора
@@ -191,6 +193,24 @@ func TestParseFlagsPartialConfigFile(t *testing.T) {
 	}
 }
 
+// Самый длинный период, который помещается в time.Duration, агент принимает —
+// и во флаге, и в переменной окружения.
+func TestParseFlagsLongestInterval(t *testing.T) {
+	const longest = 9223372036 * time.Second
+
+	fromFlags := mustParseArgs(t, []string{"-r", "9223372036", "-p", "9223372036"}, nil)
+	fromEnv := mustParseArgs(t, nil, map[string]string{
+		"REPORT_INTERVAL": "9223372036", "POLL_INTERVAL": "9223372036",
+	})
+
+	for name, cfg := range map[string]config{"флаги": fromFlags, "переменные окружения": fromEnv} {
+		if cfg.reportInterval != longest || cfg.pollInterval != longest {
+			t.Errorf("%s: reportInterval = %v, pollInterval = %v, want %v",
+				name, cfg.reportInterval, cfg.pollInterval, longest)
+		}
+	}
+}
+
 // Путь до файла задаётся флагом -c, его длинной формой -config или
 // переменной CONFIG, и переменная, как и для остальных параметров, важнее.
 func TestParseFlagsConfigPath(t *testing.T) {
@@ -258,6 +278,22 @@ func TestParseFlagsErrors(t *testing.T) {
 		},
 		{name: "нулевой период во флаге", args: []string{"-r", "0"}, wantErr: "REPORT_INTERVAL"},
 		{name: "период в переменной не число", env: map[string]string{"POLL_INTERVAL": "2s"}, wantErr: "POLL_INTERVAL"},
+		{name: "период во флаге не число", args: []string{"-p", "2s"}, wantErr: "-p"},
+		// Оба числа секунд не помещаются в time.Duration. Первое при умножении
+		// на time.Second превратилось бы в 290 миллисекунд — период, с которым
+		// агент запустился бы как ни в чём не бывало.
+		{name: "переполнение в -r", args: []string{"-r", "18446744074"}, wantErr: "out of range"},
+		{name: "переполнение в -p", args: []string{"-p", "9223372037"}, wantErr: "out of range"},
+		{
+			name:    "переполнение в REPORT_INTERVAL",
+			env:     map[string]string{"REPORT_INTERVAL": "18446744074"},
+			wantErr: "REPORT_INTERVAL: interval of 18446744074 seconds is out of range",
+		},
+		{
+			name:    "переполнение в POLL_INTERVAL",
+			env:     map[string]string{"POLL_INTERVAL": "9223372037"},
+			wantErr: "POLL_INTERVAL: interval of 9223372037 seconds is out of range",
+		},
 		{
 			name:    "подпись по gRPC",
 			args:    []string{"--grpc-addr", "localhost:3200", "-k", "secret"},
@@ -374,27 +410,28 @@ func TestEnvHelpers(t *testing.T) {
 
 	t.Run("секунды", func(t *testing.T) {
 		got := time.Minute
+		dst := (*seconds.Duration)(&got)
 
-		if err := envSeconds("TEST_POLL_INTERVAL", &got); err != nil || got != time.Minute {
+		if err := envText("TEST_POLL_INTERVAL", dst); err != nil || got != time.Minute {
 			t.Errorf("незаданная переменная: got = %v, err = %v", got, err)
 		}
 
 		t.Setenv("TEST_POLL_INTERVAL", "3")
 
-		if err := envSeconds("TEST_POLL_INTERVAL", &got); err != nil || got != 3*time.Second {
-			t.Errorf("envSeconds() = %v, err = %v, want 3s без ошибки", got, err)
+		if err := envText("TEST_POLL_INTERVAL", dst); err != nil || got != 3*time.Second {
+			t.Errorf("envText() = %v, err = %v, want 3s без ошибки", got, err)
 		}
 
 		// В переменной — целые секунды, как во флаге, а не длительность, как
 		// в файле.
 		t.Setenv("TEST_POLL_INTERVAL", "3s")
 
-		err := envSeconds("TEST_POLL_INTERVAL", &got)
+		err := envText("TEST_POLL_INTERVAL", dst)
 		if err == nil {
-			t.Fatal("envSeconds() = nil, ожидалась ошибка разбора")
+			t.Fatal("envText() = nil, ожидалась ошибка разбора")
 		}
 		if !strings.Contains(err.Error(), "TEST_POLL_INTERVAL") {
-			t.Errorf("envSeconds() = %q, в сообщении нет имени переменной", err)
+			t.Errorf("envText() = %q, в сообщении нет имени переменной", err)
 		}
 		if got != 3*time.Second {
 			t.Errorf("после ошибки значение стало %v, должно остаться 3s", got)

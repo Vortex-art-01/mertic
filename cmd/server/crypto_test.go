@@ -54,7 +54,7 @@ func TestRunAcceptsEncryptedBatches(t *testing.T) {
 		{ID: "PollCount", MType: model.Counter, Delta: &delta},
 	}
 
-	if err := agent.NewClient(base, signKey, publicKey).SendBatch(ctx, batch); err != nil {
+	if err := agent.NewClient(base, signKey, publicKey).SendBatch(ctx, "", batch); err != nil {
 		t.Fatalf("SendBatch() error = %v", err)
 	}
 
@@ -143,7 +143,7 @@ func TestRouterWithoutKeyRejectsEncryptedBatch(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	err := agent.NewClient(ts.URL, "", &cryptotest.Key(t).PublicKey).SendBatch(t.Context(), batch)
+	err := agent.NewClient(ts.URL, "", &cryptotest.Key(t).PublicKey).SendBatch(t.Context(), "", batch)
 
 	status, ok := errors.AsType[*agent.StatusError](err)
 	if !ok || status.Code != http.StatusUnsupportedMediaType {

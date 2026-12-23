@@ -295,6 +295,24 @@ func TestParseFlagsErrors(t *testing.T) {
 			wantErr: `duration must be a string such as "1s", got 300`,
 		},
 		{name: "STORE_INTERVAL не число", env: map[string]string{"STORE_INTERVAL": "5s"}, wantErr: "STORE_INTERVAL"},
+		{name: "-i не число", args: []string{"-i", "5s"}, wantErr: "-i"},
+		// Числа секунд, которые не помещаются в time.Duration. Умножение на
+		// time.Second превратило бы первое в 290 миллисекунд, а второе — в
+		// отрицательный интервал, то есть в запись дампа после каждого
+		// изменения, и сервер молча запустился бы с другими настройками.
+		{name: "переполнение в -i", args: []string{"-i", "18446744074"}, wantErr: "out of range"},
+		{name: "переполнение в -i до отрицательного", args: []string{"-i", "9223372037"}, wantErr: "out of range"},
+		{
+			name:    "переполнение в STORE_INTERVAL",
+			env:     map[string]string{"STORE_INTERVAL": "18446744074"},
+			wantErr: "STORE_INTERVAL: interval of 18446744074 seconds is out of range",
+		},
+		{
+			name:    "переполнение в STORE_INTERVAL до отрицательного",
+			env:     map[string]string{"STORE_INTERVAL": "9223372037"},
+			wantErr: "STORE_INTERVAL: interval of 9223372037 seconds is out of range",
+		},
+		{name: "-t без маски", args: []string{"-t", "192.168.1.10"}, wantErr: "-t"},
 		{name: "RESTORE не булево", env: map[string]string{"RESTORE": "maybe"}, wantErr: "RESTORE"},
 		{
 			name:    "подсеть без маски в файле",
@@ -344,17 +362,32 @@ func TestParseFlagsNegativeStoreInterval(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
+		env  map[string]string
 	}{
 		{name: "флаг", args: []string{"-i", "-5"}},
+		{name: "переменная окружения", env: map[string]string{"STORE_INTERVAL": "-5"}},
 		{name: "файл", args: []string{"-c", writeConfig(t, `{"store_interval": "-1s"}`)}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := mustParseArgs(t, tt.args, nil).storeInterval; got != 0 {
+			if got := mustParseArgs(t, tt.args, tt.env).storeInterval; got != 0 {
 				t.Errorf("storeInterval = %v, want 0", got)
 			}
 		})
+	}
+}
+
+// Самый длинный интервал, который помещается в time.Duration, сервер принимает —
+// и во флаге, и в переменной окружения.
+func TestParseFlagsLongestStoreInterval(t *testing.T) {
+	const longest = 9223372036 * time.Second
+
+	fromFlag := mustParseArgs(t, []string{"-i", "9223372036"}, nil).storeInterval
+	fromEnv := mustParseArgs(t, nil, map[string]string{"STORE_INTERVAL": "9223372036"}).storeInterval
+
+	if fromFlag != longest || fromEnv != longest {
+		t.Errorf("storeInterval: из флага %v, из переменной %v, want %v", fromFlag, fromEnv, longest)
 	}
 }
 

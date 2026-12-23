@@ -11,8 +11,10 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
 	"github.com/Vortex-art-01/mertic/internal/retry"
@@ -40,7 +42,8 @@ var connectParams = grpc.ConnectParams{
 // клиент передаёт IP-адрес, с которого уходит вызов: по нему сервер проверяет
 // доверенную подсеть. Отправку, которая не дошла до сервера или получила в
 // ответ временную ошибку, клиент повторяет с паузами 1s, 3s, 5s — как и
-// [Client].
+// [Client]. Метаданные [batchid.MetadataKey] с идентификатором пакета у всех
+// попыток одни, и по ним сервер узнаёт повтор пакета, который уже сохранил.
 //
 // Подписи и шифрования, как у [Client], у него нет. Пакет он не сжимает:
 // protobuf и так компактен, а компрессор gzip занимает сотни килобайт памяти,
@@ -84,8 +87,8 @@ func NewGRPCClient(addr string) (*GRPCClient, error) {
 	}, nil
 }
 
-// SendBatch отправляет метрики одним вызовом UpdateMetrics; пустой пакет не
-// отправляется.
+// SendBatch отправляет метрики одним вызовом UpdateMetrics с идентификатором
+// пакета id; пустой пакет не отправляется.
 //
 // Метрику неизвестного типа, gauge без значения или counter без приращения
 // protobuf передать не может: незаданное число в нём — ноль. Gauge со
@@ -93,8 +96,10 @@ func NewGRPCClient(addr string) (*GRPCClient, error) {
 // пакет SendBatch не отправляет и сразу возвращает ошибку.
 //
 // Если сервер так и не принял пакет, ошибка содержит статус gRPC: достать его
-// можно через status.FromError или status.Code.
-func (c *GRPCClient) SendBatch(ctx context.Context, metrics []model.Metrics) error {
+// можно через status.FromError или status.Code. Как и у [Client.SendBatch],
+// ошибка не значит, что сервер пакета не сохранил, и повторять отправку нужно с
+// тем же id.
+func (c *GRPCClient) SendBatch(ctx context.Context, id string, metrics []model.Metrics) error {
 	if len(metrics) == 0 {
 		return nil
 	}
@@ -102,6 +107,10 @@ func (c *GRPCClient) SendBatch(ctx context.Context, metrics []model.Metrics) err
 	req, err := toProto(metrics)
 	if err != nil {
 		return fmt.Errorf("convert batch of %d: %w", len(metrics), err)
+	}
+
+	if id != "" {
+		ctx = metadata.AppendToOutgoingContext(ctx, batchid.MetadataKey, id)
 	}
 
 	err = retry.DoWith(ctx, c.delays, retriableRPC, func() error {

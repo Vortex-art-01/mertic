@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ func newGateSender() *gateSender {
 	}
 }
 
-func (s *gateSender) SendBatch(ctx context.Context, metrics []model.Metrics) error {
+func (s *gateSender) SendBatch(ctx context.Context, _ string, metrics []model.Metrics) error {
 	select {
 	case s.started <- struct{}{}:
 	default:
@@ -84,12 +85,19 @@ func waitDone(t *testing.T, done <-chan struct{}, what string) {
 	}
 }
 
-// pendingPollCount — сколько опросов коллектор ещё не отдал в пакет.
-func pendingPollCount(a *Agent) int64 {
-	a.collector.mu.Lock()
-	defer a.collector.mu.Unlock()
+// waitPolls ждёт, пока агент накопит не меньше n опросов, о которых сервер ещё не
+// знает. Начавшейся отправки для этого мало: первым может уйти пакет с одними
+// системными метриками, без PollCount.
+func waitPolls(t *testing.T, a *Agent, n int64) {
+	t.Helper()
 
-	return a.collector.pollCount
+	deadline := time.Now().Add(5 * time.Second)
+	for a.collector.Undelivered() < n {
+		if time.Now().After(deadline) {
+			t.Fatal("agent did not poll")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // Отмена контекста не обрывает отправку, которая уже идёт: агент дожидается её
@@ -108,6 +116,7 @@ func TestAgentRunFinishesStartedSendOnStop(t *testing.T) {
 		t.Fatal("no send started")
 	}
 
+	waitPolls(t, a, 1)
 	cancel()
 
 	select {
@@ -126,7 +135,7 @@ func TestAgentRunFinishesStartedSendOnStop(t *testing.T) {
 	if sender.pollCount == 0 {
 		t.Error("PollCount was not delivered")
 	}
-	if pending := pendingPollCount(a); pending != 0 {
+	if pending := a.collector.Undelivered(); pending != 0 {
 		t.Errorf("%d polls were not delivered", pending)
 	}
 	if strings.Contains(logs.String(), "failed") {
@@ -144,14 +153,7 @@ func TestAgentRunSendsRemainingMetricsOnStop(t *testing.T) {
 
 	cancel, done := runAgent(t, a)
 
-	deadline := time.Now().Add(5 * time.Second)
-	for pendingPollCount(a) < 3 {
-		if time.Now().After(deadline) {
-			t.Fatal("agent did not poll")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
+	waitPolls(t, a, 3)
 	cancel()
 	waitDone(t, done, "Run did not return after the context was canceled")
 
@@ -166,7 +168,7 @@ func TestAgentRunSendsRemainingMetricsOnStop(t *testing.T) {
 			t.Errorf("gauge %q not sent", name)
 		}
 	}
-	if pending := pendingPollCount(a); pending != 0 {
+	if pending := a.collector.Undelivered(); pending != 0 {
 		t.Errorf("%d polls were not delivered", pending)
 	}
 	for _, want := range []string{"stopping agent", "remaining metrics sent"} {
@@ -193,6 +195,7 @@ func TestAgentRunGivesUpAfterShutdownTimeout(t *testing.T) {
 		t.Fatal("no send started")
 	}
 
+	waitPolls(t, a, 1)
 	cancel()
 	stopped := time.Now()
 
@@ -211,7 +214,63 @@ func TestAgentRunGivesUpAfterShutdownTimeout(t *testing.T) {
 	}
 
 	// Учёт не сбился: коллектор помнит опросы, которые так и не дошли.
-	if pendingPollCount(a) == 0 {
+	if a.collector.Undelivered() == 0 {
 		t.Error("undelivered PollCount was dropped from the collector")
+	}
+}
+
+// Последняя перед остановкой отправка осталась без ответа, хотя сервер её
+// сохранил. При остановке её приращение уходит отдельным пакетом под прежним
+// идентификатором, а новые опросы — следующим: сложить их вместе нельзя, иначе
+// сервер прибавил бы и то, что уже посчитал.
+func TestAgentFlushSendsUnconfirmedPollsSeparately(t *testing.T) {
+	sender := newSenderMock()
+	a, logs := newTestAgent(sender)
+
+	a.collector.PollRuntime()
+	sender.loseResponses(errors.New("connection reset"))
+	report(t.Context(), a)
+
+	sender.loseResponses(nil)
+	a.collector.PollRuntime()
+	a.collector.PollRuntime()
+	a.flush(t.Context())
+
+	if got := sender.counters[pollCountMetric]; got != 3 {
+		t.Errorf("PollCount = %d, want 3", got)
+	}
+	checkRepeatedPolls(t, sender.polls, 2, 1, 2)
+
+	if pending := a.collector.Undelivered(); pending != 0 {
+		t.Errorf("%d polls were not delivered", pending)
+	}
+	if got := strings.Count(logs.String(), "remaining metrics sent"); got != 2 {
+		t.Errorf("log has %d records about sent metrics, want 2:\n%s", got, logs)
+	}
+}
+
+// Сервер так и не поднялся. После первой же неудачи агент сдаётся, а в логе
+// остаётся, сколько опросов не подтверждено всего, а не только в этом пакете.
+func TestAgentFlushReportsEveryUndeliveredPoll(t *testing.T) {
+	sender := newSenderMock()
+	sender.fail(errors.New("server unavailable"))
+
+	a, logs := newTestAgent(sender)
+
+	a.collector.PollRuntime()
+	report(t.Context(), a)
+
+	a.collector.PollRuntime()
+	a.collector.PollRuntime()
+	logs.Reset()
+	a.flush(t.Context())
+
+	if got := len(sender.polls); got != 2 {
+		t.Errorf("agent tried to send %d batches, want 2: one report and one attempt on stop", got)
+	}
+	for _, want := range []string{"failed to send remaining metrics", `"poll_count":3`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log must contain %q, got:\n%s", want, logs)
+		}
 	}
 }

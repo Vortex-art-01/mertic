@@ -98,7 +98,7 @@ func newBlockingStorage() *blockingStorage {
 	}
 }
 
-func (s *blockingStorage) SaveBatch(ctx context.Context, metrics []model.Metrics) error {
+func (s *blockingStorage) SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error {
 	select {
 	case s.entered <- struct{}{}:
 	default:
@@ -106,7 +106,7 @@ func (s *blockingStorage) SaveBatch(ctx context.Context, metrics []model.Metrics
 
 	select {
 	case <-s.release:
-		return s.MemStorage.SaveBatch(ctx, metrics)
+		return s.MemStorage.SaveBatch(ctx, id, metrics)
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -153,7 +153,7 @@ func TestRunAcceptsMetricsOverGRPC(t *testing.T) {
 	}
 
 	for range 2 {
-		if err := client.SendBatch(t.Context(), batch); err != nil {
+		if err := client.SendBatch(t.Context(), "", batch); err != nil {
 			t.Fatalf("SendBatch: %v", err)
 		}
 	}
@@ -291,7 +291,7 @@ func TestRunAuditsGRPCCalls(t *testing.T) {
 	client := newGRPCAgent(t, cfg.grpcAddr)
 
 	value, delta := 1.0, int64(2)
-	err := client.SendBatch(t.Context(), []model.Metrics{
+	err := client.SendBatch(t.Context(), "", []model.Metrics{
 		{ID: "Alloc", MType: model.Gauge, Value: &value},
 		{ID: "PollCount", MType: model.Counter, Delta: &delta},
 	})
@@ -300,7 +300,7 @@ func TestRunAuditsGRPCCalls(t *testing.T) {
 	}
 
 	// Пустой пакет и отклонённый в аудит не попадают.
-	if err = client.SendBatch(t.Context(), nil); err != nil {
+	if err = client.SendBatch(t.Context(), "", nil); err != nil {
 		t.Fatalf("SendBatch(empty): %v", err)
 	}
 	_, err = newRawGRPCClient(t, cfg.grpcAddr).UpdateMetrics(t.Context(), &pb.UpdateMetricsRequest{
@@ -367,7 +367,7 @@ func TestGRPCServerTrustedSubnet(t *testing.T) {
 
 			_, addr := startGRPCServer(t, repo, subnet, slog.New(slog.NewJSONHandler(logs, nil)))
 
-			err := newGRPCAgent(t, addr).SendBatch(t.Context(), alloc(1.5))
+			err := newGRPCAgent(t, addr).SendBatch(t.Context(), "", alloc(1.5))
 			if got := status.Code(err); got != tt.wantCode {
 				t.Errorf("error = %v, want code %s", err, tt.wantCode)
 			}
@@ -417,7 +417,7 @@ func TestGRPCServerRejectsOversizedBatch(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: strings.Repeat("a", maxRequestBody), MType: model.Gauge, Value: &value}}
 
-	err := newGRPCAgent(t, addr).SendBatch(t.Context(), batch)
+	err := newGRPCAgent(t, addr).SendBatch(t.Context(), "", batch)
 	if got := status.Code(err); got != codes.ResourceExhausted {
 		t.Errorf("error = %v, want code %s", err, codes.ResourceExhausted)
 	}

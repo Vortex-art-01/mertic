@@ -6,12 +6,16 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
+	"github.com/Vortex-art-01/mertic/internal/model"
 	"github.com/Vortex-art-01/mertic/internal/repository"
 )
 
-// benchRepo заполняет хранилище size метриками поровну двух типов.
-func benchRepo(b *testing.B, size int) *repository.MemStorage {
+// benchRepo заполняет хранилище size метриками поровну двух типов и
+// идентификаторами batches недавних пакетов.
+func benchRepo(b *testing.B, size, batches int) *repository.MemStorage {
 	b.Helper()
 
 	ctx := context.Background()
@@ -27,18 +31,30 @@ func benchRepo(b *testing.B, size int) *repository.MemStorage {
 		}
 	}
 
+	for range batches {
+		_ = repo.RestoreBatch(ctx, model.AppliedBatch{ID: batchid.New(), AppliedAt: time.Now()})
+	}
+
 	return repo
 }
 
-// 44 метрики присылает один агент, 1000 — запас на пользовательские метрики.
+// 44 метрики присылает один агент, 1000 — запас на пользовательские метрики. 360
+// пакетов один агент отправляет за час, пока сервер помнит их идентификаторы.
 func BenchmarkFile(b *testing.B) {
 	ctx := context.Background()
 	l := slog.New(slog.DiscardHandler)
 
-	for _, size := range []int{44, 1000} {
-		repo := benchRepo(b, size)
+	for _, bb := range []struct {
+		name          string
+		size, batches int
+	}{
+		{name: "44", size: 44},
+		{name: "1000", size: 1000},
+		{name: "44+360", size: 44, batches: 360},
+	} {
+		repo := benchRepo(b, bb.size, bb.batches)
 
-		b.Run(fmt.Sprintf("snapshot/%d", size), func(b *testing.B) {
+		b.Run("snapshot/"+bb.name, func(b *testing.B) {
 			f := newFile(ctx, filepath.Join(b.TempDir(), "metrics-db.json"), repo, false, l)
 
 			b.ReportAllocs()
@@ -50,7 +66,7 @@ func BenchmarkFile(b *testing.B) {
 		})
 
 		// В режиме STORE_INTERVAL=0 такая запись идёт на каждое изменение.
-		b.Run(fmt.Sprintf("save/%d", size), func(b *testing.B) {
+		b.Run("save/"+bb.name, func(b *testing.B) {
 			f := newFile(ctx, filepath.Join(b.TempDir(), "metrics-db.json"), repo, false, l)
 
 			b.ReportAllocs()
@@ -61,7 +77,7 @@ func BenchmarkFile(b *testing.B) {
 			}
 		})
 
-		b.Run(fmt.Sprintf("load/%d", size), func(b *testing.B) {
+		b.Run("load/"+bb.name, func(b *testing.B) {
 			f := newFile(ctx, filepath.Join(b.TempDir(), "metrics-db.json"), repo, false, l)
 			if err := f.save(ctx); err != nil {
 				b.Fatal(err)

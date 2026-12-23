@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/crypto/cryptotest"
 	"github.com/Vortex-art-01/mertic/internal/hash"
@@ -160,7 +162,7 @@ func TestClientSendBatch(t *testing.T) {
 		{ID: "PollCount", MType: model.Counter, Delta: &delta},
 	}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -208,7 +210,7 @@ func TestClientSendsRealIP(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -229,7 +231,7 @@ func TestClientSendsRealIP(t *testing.T) {
 func TestClientSendBatchSkipsEmpty(t *testing.T) {
 	client, requests := newTestServer(t, http.StatusOK)
 
-	if err := client.SendBatch(t.Context(), nil); err != nil {
+	if err := client.SendBatch(t.Context(), "", nil); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -244,7 +246,7 @@ func TestClientSendBatchErrorStatus(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err == nil {
+	if err := client.SendBatch(t.Context(), "", batch); err == nil {
 		t.Error("expected error on non-200 response, got nil")
 	}
 }
@@ -286,13 +288,53 @@ func TestClientRetriesUntilServerRecovers(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
 	// Две неудачи и успех с третьей попытки.
 	if *requests != 3 {
 		t.Errorf("server got %d requests, want 3", *requests)
+	}
+}
+
+// Идентификатор пакета у всех попыток один: по нему сервер узнаёт повтор. Без
+// идентификатора нет и заголовка.
+func TestClientRepeatsBatchID(t *testing.T) {
+	for _, id := range []string{"batch-1", ""} {
+		t.Run("id="+id, func(t *testing.T) {
+			var ids [][]string
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ids = append(ids, r.Header.Values(batchid.Header))
+
+				if len(ids) < 3 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer srv.Close()
+
+			value := 1.0
+			batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
+
+			if err := newTestClient(srv.URL, "").SendBatch(t.Context(), id, batch); err != nil {
+				t.Fatalf("SendBatch: %v", err)
+			}
+
+			var want []string
+			if id != "" {
+				want = []string{id}
+			}
+
+			if len(ids) != 3 {
+				t.Fatalf("server got %d requests, want 3", len(ids))
+			}
+			for i, got := range ids {
+				if !slices.Equal(got, want) {
+					t.Errorf("attempt %d: %s = %q, want %q", i+1, batchid.Header, got, want)
+				}
+			}
+		})
 	}
 }
 
@@ -303,7 +345,7 @@ func TestClientGivesUpAfterThreeRetries(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	err := client.SendBatch(t.Context(), batch)
+	err := client.SendBatch(t.Context(), "", batch)
 	if err == nil {
 		t.Fatal("expected error after all attempts failed, got nil")
 	}
@@ -324,7 +366,7 @@ func TestClientDoesNotRetryBadRequest(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err == nil {
+	if err := client.SendBatch(t.Context(), "", batch); err == nil {
 		t.Fatal("expected error on 400 response, got nil")
 	}
 
@@ -341,7 +383,7 @@ func TestClientRetriesUnreachableServer(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	err := client.SendBatch(t.Context(), batch)
+	err := client.SendBatch(t.Context(), "", batch)
 	if err == nil {
 		t.Fatal("expected error when server is unreachable, got nil")
 	}
@@ -362,7 +404,7 @@ func TestClientStopsRetryingOnCanceledContext(t *testing.T) {
 	value := 1.0
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(ctx, batch); err == nil {
+	if err := client.SendBatch(ctx, "", batch); err == nil {
 		t.Fatal("expected error on canceled context, got nil")
 	}
 
@@ -381,7 +423,7 @@ func TestClientSignsBatch(t *testing.T) {
 	value := 123.45
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -405,7 +447,7 @@ func TestClientDoesNotSignWithoutKey(t *testing.T) {
 	value := 123.45
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 
@@ -431,7 +473,7 @@ func TestClientEncryptsBatch(t *testing.T) {
 	value := 123.45
 	batch := []model.Metrics{{ID: "Alloc", MType: model.Gauge, Value: &value}}
 
-	if err := client.SendBatch(t.Context(), batch); err != nil {
+	if err := client.SendBatch(t.Context(), "", batch); err != nil {
 		t.Fatalf("SendBatch: %v", err)
 	}
 

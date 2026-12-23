@@ -52,6 +52,29 @@ func TestAttachSyncWritesDumpOnUpdate(t *testing.T) {
 	}
 }
 
+// В синхронном режиме идентификатор пакета попадает на диск вместе с его
+// приращениями. Если сервер упадёт, не успев ответить агенту, после перезапуска
+// он узнает повтор. Последнего дампа из Close здесь нет, как и при падении.
+func TestAttachSyncRecognizesRepeatedBatchAfterCrash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics-db.json")
+
+	crashed, _ := attach(t, Config{Path: path})
+	if err := crashed.SaveBatch(t.Context(), "first", batch(3)); err != nil {
+		t.Fatalf("SaveBatch() error = %v", err)
+	}
+
+	restarted, repo := attach(t, Config{Path: path, Restore: true})
+	for _, id := range []string{"first", "second"} {
+		if err := restarted.SaveBatch(t.Context(), id, batch(3)); err != nil {
+			t.Fatalf("SaveBatch(%q) error = %v", id, err)
+		}
+	}
+
+	if v, _, _ := repo.GetCounter(t.Context(), "PollCount"); v != 6 {
+		t.Errorf("counter PollCount = %d, want 6", v)
+	}
+}
+
 // Обновления идут мимо обёртки: в асинхронном режиме их на диск относит
 // фоновая запись по тикам.
 func TestAttachAsyncWritesDumpPeriodically(t *testing.T) {

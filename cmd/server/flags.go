@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Vortex-art-01/mertic/internal/configfile"
+	"github.com/Vortex-art-01/mertic/internal/seconds"
 )
 
 type config struct {
@@ -58,9 +59,8 @@ type fileConfig struct {
 // окружения.
 func parseFlags() (config, error) {
 	var (
-		cfg           config
-		configPath    string
-		storeInterval int64
+		cfg        config
+		configPath string
 	)
 
 	flag.StringVar(&configPath, "c", "", "путь до файла конфигурации в формате JSON")
@@ -68,7 +68,11 @@ func parseFlags() (config, error) {
 	flag.StringVar(&cfg.runAddr, "a", "localhost:8080", "адрес эндпоинта HTTP-сервера")
 	flag.StringVar(&cfg.grpcAddr, "grpc-addr", "",
 		"адрес gRPC-сервера, например localhost:3200 (пустой — gRPC выключен)")
-	flag.Int64Var(&storeInterval, "i", 300, "интервал сохранения метрик на диск, сек (0 — писать синхронно)")
+	// Интервал и из флага, и из переменной окружения разбирает тип
+	// seconds.Duration: он не даст большому числу секунд переполнить
+	// time.Duration и превратиться в другой интервал.
+	flag.TextVar((*seconds.Duration)(&cfg.storeInterval), "i", seconds.Duration(300*time.Second),
+		"интервал сохранения метрик на диск, `сек` (0 — писать синхронно)")
 	flag.StringVar(&cfg.fileStorage, "f", "/tmp/metrics-db.json", "путь до файла с сохранёнными метриками")
 	flag.BoolVar(&cfg.restore, "r", true, "загружать ранее сохранённые метрики при старте")
 	flag.StringVar(&cfg.databaseDSN, "d", "", "строка подключения к базе данных PostgreSQL")
@@ -84,9 +88,11 @@ func parseFlags() (config, error) {
 	flag.TextVar(&cfg.trustedSubnet, "t", netip.Prefix{},
 		"доверенная подсеть агентов в нотации CIDR, например 192.168.1.0/24 (пустая — принимать метрики от всех)")
 
-	flag.Parse()
-
-	cfg.storeInterval = time.Duration(storeInterval) * time.Second
+	// На ошибке в аргументах flag.CommandLine сам завершает программу. Сюда
+	// ошибка попадает, только если набор настроен её возвращать, как в тестах.
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		return config{}, err
+	}
 
 	// Как и для любого параметра, переменная окружения CONFIG важнее флага -c.
 	envString("CONFIG", &configPath)
@@ -144,7 +150,7 @@ func applyEnv(cfg *config) error {
 	envString("CRYPTO_KEY", &cfg.cryptoKey)
 
 	return errors.Join(
-		envSeconds("STORE_INTERVAL", &cfg.storeInterval),
+		envText("STORE_INTERVAL", (*seconds.Duration)(&cfg.storeInterval)),
 		envBool("RESTORE", &cfg.restore),
 		envText("TRUSTED_SUBNET", &cfg.trustedSubnet),
 	)
@@ -154,23 +160,6 @@ func envString(name string, dst *string) {
 	if v, ok := os.LookupEnv(name); ok {
 		*dst = v
 	}
-}
-
-// envSeconds читает из переменной name целое число секунд.
-func envSeconds(name string, dst *time.Duration) error {
-	raw, ok := os.LookupEnv(name)
-	if !ok {
-		return nil
-	}
-
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return fmt.Errorf("некорректное значение %s: %w", name, err)
-	}
-
-	*dst = time.Duration(v) * time.Second
-
-	return nil
 }
 
 // envText разбирает переменную name методом UnmarshalText значения dst — так

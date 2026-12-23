@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/model"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
 	"github.com/Vortex-art-01/mertic/internal/realip"
@@ -38,6 +39,7 @@ func (m *mockAuditor) Notify(event audit.Event) {
 type mockStorage struct {
 	gauges   map[string]float64
 	counters map[string]int64
+	ids      []string // идентификаторы сохранённых пакетов
 	calls    int
 	err      error
 }
@@ -49,12 +51,13 @@ func newMockStorage() *mockStorage {
 	}
 }
 
-func (m *mockStorage) SaveBatch(_ context.Context, metrics []model.Metrics) error {
+func (m *mockStorage) SaveBatch(_ context.Context, id string, metrics []model.Metrics) error {
 	if m.err != nil {
 		return m.err
 	}
 
 	m.calls++
+	m.ids = append(m.ids, id)
 
 	for _, metric := range metrics {
 		switch metric.MType {
@@ -75,10 +78,19 @@ var agentAddr = &net.TCPAddr{IP: net.IPv4(192, 168, 0, 42), Port: 5555}
 // адресом agentAddr, и возвращает то, что сервис написал в лог, вместе с
 // ошибкой вызова.
 func update(storage MetricsStorage, auditor Auditor, metrics ...*pb.Metric) (string, error) {
+	return updateWithID(storage, auditor, nil, metrics...)
+}
+
+// updateWithID делает то же самое, передавая идентификаторы batchIDs в
+// метаданных x-batch-id.
+func updateWithID(storage MetricsStorage, auditor Auditor, batchIDs []string, metrics ...*pb.Metric) (string, error) {
 	var logs bytes.Buffer
 	l := slog.New(slog.NewJSONHandler(&logs, nil))
 
 	ctx := peer.NewContext(context.Background(), &peer.Peer{Addr: agentAddr})
+	if len(batchIDs) > 0 {
+		ctx = metadata.NewIncomingContext(ctx, metadata.MD{batchid.MetadataKey: batchIDs})
+	}
 
 	_, err := NewMetrics(storage, auditor, l).UpdateMetrics(ctx, &pb.UpdateMetricsRequest{Metrics: metrics})
 
@@ -136,6 +148,62 @@ func TestUpdateMetricsAccumulatesRepeatedCounter(t *testing.T) {
 	}
 	if got := storage.gauges["HeapAlloc"]; got != 2 {
 		t.Errorf("HeapAlloc = %v, want 2", got)
+	}
+}
+
+// Повтор распознаёт хранилище, а сервис передаёт ему идентификатор из метаданных.
+// Без него — старый агент или grpcurl — пакет принимается как раньше.
+func TestUpdateMetricsPassesBatchID(t *testing.T) {
+	storage := newMockStorage()
+
+	for _, batchIDs := range [][]string{{"batch-1"}, nil} {
+		logs, err := updateWithID(storage, &mockAuditor{}, batchIDs, counter("PollCount", 3))
+		if err != nil {
+			t.Errorf("batch ids %q: UpdateMetrics: %v", batchIDs, err)
+		}
+		if logs != "" {
+			t.Errorf("batch ids %q: successful update must not log, got:\n%s", batchIDs, logs)
+		}
+	}
+
+	if want := []string{"batch-1", ""}; !slices.Equal(storage.ids, want) {
+		t.Errorf("storage got batch ids %q, want %q", storage.ids, want)
+	}
+}
+
+// Клиент с негодным идентификатором рассчитывает на защиту от повторов, но
+// сервер не смог бы её дать. Поэтому такой пакет отклоняется, а не сохраняется
+// без идентификатора.
+func TestUpdateMetricsRejectsInvalidBatchID(t *testing.T) {
+	for name, batchIDs := range map[string][]string{
+		"пустой": {""},
+		"недопустимые символы": {"batch 1"},
+		"слишком длинный":      {strings.Repeat("a", 65)},
+		"два значения":         {"batch-1", "batch-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			storage := newMockStorage()
+			auditor := &mockAuditor{}
+
+			logs, err := updateWithID(storage, auditor, batchIDs, counter("PollCount", 3))
+
+			st := status.Convert(err)
+			if st.Code() != codes.InvalidArgument {
+				t.Errorf("code = %s, want %s", st.Code(), codes.InvalidArgument)
+			}
+			if !strings.Contains(st.Message(), "batch id") {
+				t.Errorf("message = %q, want it to name the batch id", st.Message())
+			}
+			if storage.calls != 0 {
+				t.Errorf("rejected batch must not reach storage, got %d calls", storage.calls)
+			}
+			if len(auditor.events) != 0 {
+				t.Errorf("events = %+v, want none", auditor.events)
+			}
+			if !strings.Contains(logs, "batch update rejected") {
+				t.Errorf("log must explain the refusal, got:\n%s", logs)
+			}
+		})
 	}
 }
 

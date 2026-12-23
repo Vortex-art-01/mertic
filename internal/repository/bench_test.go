@@ -53,7 +53,7 @@ func BenchmarkMemStorage(b *testing.B) {
 
 	b.Run("GetGauge", func(b *testing.B) {
 		s := NewMemStorage()
-		_ = s.SaveBatch(ctx, batch)
+		_ = s.SaveBatch(ctx, "", batch)
 
 		b.ReportAllocs()
 		for b.Loop() {
@@ -66,7 +66,7 @@ func BenchmarkMemStorage(b *testing.B) {
 
 		b.ReportAllocs()
 		for b.Loop() {
-			_ = s.SaveBatch(ctx, batch)
+			_ = s.SaveBatch(ctx, "", batch)
 		}
 	})
 
@@ -74,12 +74,12 @@ func BenchmarkMemStorage(b *testing.B) {
 	// под нагрузкой, и именно здесь виден спор за мьютекс.
 	b.Run("Parallel", func(b *testing.B) {
 		s := NewMemStorage()
-		_ = s.SaveBatch(ctx, batch)
+		_ = s.SaveBatch(ctx, "", batch)
 
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				_ = s.SaveBatch(ctx, batch)
+				_ = s.SaveBatch(ctx, "", batch)
 				_, _, _ = s.GetGauge(ctx, batch[0].ID)
 			}
 		})
@@ -88,7 +88,7 @@ func BenchmarkMemStorage(b *testing.B) {
 	// Копия всех значений нужна странице со списком и дампу.
 	b.Run("Gauges", func(b *testing.B) {
 		s := NewMemStorage()
-		_ = s.SaveBatch(ctx, benchBatch(1000))
+		_ = s.SaveBatch(ctx, "", benchBatch(1000))
 
 		b.ReportAllocs()
 		for b.Loop() {

@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/handler/updatesjson"
 	"github.com/Vortex-art-01/mertic/internal/repository"
 )
@@ -53,6 +54,38 @@ func ExampleNew() {
 	// {"status":"ok"}
 	// Alloc = 1024
 	// PollCount = 3
+}
+
+// Агент не получил ответ и повторил пакет с тем же идентификатором. Сервер снова
+// отвечает 200, но приращение PollCount второй раз не прибавляет.
+func ExampleNew_repeated() {
+	l := slog.New(slog.DiscardHandler)
+	storage := repository.NewMemStorage()
+
+	auditor := audit.NewSubject(l)
+	defer auditor.Close()
+
+	router := chi.NewRouter()
+	router.Post("/updates/", updatesjson.New(storage, auditor, l))
+
+	id := batchid.New()
+
+	for range 2 {
+		req := httptest.NewRequest(http.MethodPost, "/updates/",
+			strings.NewReader(`[{"id":"PollCount","type":"counter","delta":5}]`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(batchid.Header, id)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		pollCount, _, _ := storage.GetCounter(context.Background(), "PollCount")
+		fmt.Println(rec.Code, "PollCount =", pollCount)
+	}
+
+	// Output:
+	// 200 PollCount = 5
+	// 200 PollCount = 5
 }
 
 // Пакет проверяется целиком до записи: одна некорректная метрика отклоняет весь

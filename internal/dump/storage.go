@@ -9,16 +9,21 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
 
-// Storage — то, что дампу нужно от хранилища: прочитать все метрики для записи в
-// файл и вернуть их на место при восстановлении.
+// Storage — то, что дампу нужно от хранилища: прочитать всё содержимое для записи
+// в файл и вернуть его на место при восстановлении.
 type Storage interface {
-	Gauges(ctx context.Context) (map[string]float64, error)
-	Counters(ctx context.Context) (map[string]int64, error)
+	// Snapshot возвращает содержимое на один момент времени: в нём не бывает
+	// половины пакета или приращений без идентификатора их пакета.
+	Snapshot(ctx context.Context) (model.Snapshot, error)
+
 	SaveGauge(ctx context.Context, name string, value float64) error
 
 	// SetCounter записывает значение счётчика как есть, а не прибавляет его: в
 	// дампе лежит уже накопленная сумма.
 	SetCounter(ctx context.Context, name string, value int64) error
+
+	// RestoreBatch запоминает пакет, приращения которого уже есть в счётчиках.
+	RestoreBatch(ctx context.Context, batch model.AppliedBatch) error
 }
 
 // Metrics — хранилище, к которому подключается дамп: всё, что нужно серверу, и
@@ -26,9 +31,11 @@ type Storage interface {
 type Metrics interface {
 	Storage
 	AddCounter(ctx context.Context, name string, value int64) error
-	SaveBatch(ctx context.Context, metrics []model.Metrics) error
+	SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error
 	GetGauge(ctx context.Context, name string) (float64, bool, error)
 	GetCounter(ctx context.Context, name string) (int64, bool, error)
+	Gauges(ctx context.Context) (map[string]float64, error)
+	Counters(ctx context.Context) (map[string]int64, error)
 }
 
 // Config — настройки дампа.
@@ -99,8 +106,8 @@ func (s *syncStorage) AddCounter(ctx context.Context, name string, value int64) 
 }
 
 // SaveBatch сбрасывает дамп один раз на весь пакет, а не на каждую метрику.
-func (s *syncStorage) SaveBatch(ctx context.Context, metrics []model.Metrics) error {
-	if err := s.Metrics.SaveBatch(ctx, metrics); err != nil {
+func (s *syncStorage) SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error {
+	if err := s.Metrics.SaveBatch(ctx, id, metrics); err != nil {
 		return err
 	}
 
