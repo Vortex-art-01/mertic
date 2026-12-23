@@ -16,7 +16,8 @@ import (
 )
 
 // Postgres хранит метрики в PostgreSQL: gauge — в таблице gauges, counter — в
-// таблице counters. Схему создают миграции при подключении, см. database.New.
+// таблице counters, идентификаторы сохранённых пакетов — в applied_batches.
+// Схему создают миграции при подключении, см. database.New.
 //
 // Запрос, завершившийся временной ошибкой — обрыв соединения, конфликт
 // транзакций, нехватка ресурсов, — повторяется с паузами 1s, 3s, 5s. Какие
@@ -69,14 +70,19 @@ func (p *Postgres) exec(ctx context.Context, query string, args ...any) error {
 // не остаётся ничего из пакета. Повторяющиеся имена обрабатываются так же, как
 // в [MemStorage.SaveBatch]: у gauge остаётся последнее значение, приращения
 // counter складываются. Метрики без значения и неизвестных типов пропускаются.
-func (p *Postgres) SaveBatch(ctx context.Context, metrics []model.Metrics) error {
+//
+// Так же и с идентификатором пакета id: приращения из пакета с уже известным
+// идентификатором не прибавляются. Он записывается в той же транзакции, поэтому
+// защищает и от повтора самой транзакции, когда она зафиксирована, а соединение
+// с базой оборвалось раньше ответа.
+func (p *Postgres) SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error {
 	gauges, counters := splitBatch(metrics)
 	if len(gauges) == 0 && len(counters) == 0 {
 		return nil
 	}
 
 	err := retry.Do(ctx, pgerrors.Retriable, func() error {
-		return p.saveBatch(ctx, gauges, counters)
+		return p.saveBatch(ctx, id, gauges, counters)
 	})
 	if err != nil {
 		return fmt.Errorf("save batch: %w", err)
@@ -85,22 +91,66 @@ func (p *Postgres) SaveBatch(ctx context.Context, metrics []model.Metrics) error
 	return nil
 }
 
-func (p *Postgres) saveBatch(ctx context.Context, gauges map[string]float64, counters map[string]int64) error {
+func (p *Postgres) saveBatch(ctx context.Context, id string, gauges map[string]float64, counters map[string]int64) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	repeated := false
+
+	if id != "" {
+		if repeated, err = registerBatch(ctx, tx, id); err != nil {
+			return err
+		}
+	}
+
 	if err := saveGauges(ctx, tx, gauges); err != nil {
 		return err
 	}
 
-	if err := addCounters(ctx, tx, counters); err != nil {
-		return err
+	if !repeated {
+		if err := addCounters(ctx, tx, counters); err != nil {
+			return err
+		}
 	}
 
 	return tx.Commit(ctx)
+}
+
+// registerBatch записывает идентификатор пакета id и сообщает, был ли он уже
+// записан. Если пакет с тем же идентификатором прямо сейчас сохраняет другая
+// транзакция, INSERT ждёт её конца: после фиксации идентификатор занят, после
+// отката — свободен.
+//
+// Заодно с новым идентификатором registerBatch удаляет старые. Строки, которые
+// уже удаляет другая транзакция, он пропускает, а не ждёт.
+func registerBatch(ctx context.Context, tx pgx.Tx, id string) (repeated bool, err error) {
+	const insert = `INSERT INTO applied_batches (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`
+
+	tag, err := tx.Exec(ctx, insert, id)
+	if err != nil {
+		return false, fmt.Errorf("register batch %s: %w", id, err)
+	}
+
+	if tag.RowsAffected() == 0 {
+		return true, nil
+	}
+
+	const cleanup = `
+		DELETE FROM applied_batches
+		WHERE id IN (
+			SELECT id FROM applied_batches
+			WHERE applied_at < now() - $1::interval
+			FOR UPDATE SKIP LOCKED
+		)`
+
+	if _, err := tx.Exec(ctx, cleanup, batchRetention); err != nil {
+		return false, fmt.Errorf("delete expired batches: %w", err)
+	}
+
+	return false, nil
 }
 
 func saveGauges(ctx context.Context, tx pgx.Tx, gauges map[string]float64) error {

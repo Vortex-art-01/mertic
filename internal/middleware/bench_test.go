@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/logger"
+	"github.com/Vortex-art-01/mertic/internal/realip"
 )
 
 // benchBody по размеру как пакет метрик от агента: около 2,5 КБ.
@@ -114,6 +116,30 @@ func BenchmarkWithBodyLimit(b *testing.B) {
 	req := httptest.NewRequest(http.MethodPost, "/updates/", nil)
 
 	benchServe(b, WithBodyLimit(1<<20)(drainAndReply), req, []byte(benchBody))
+}
+
+// Запрос агента из доверенной подсети. Сама проверка адреса обходится без
+// аллокаций: в замере их столько же, сколько без подсети, где мидлварь
+// возвращает хендлер как есть.
+func BenchmarkWithTrustedSubnet(b *testing.B) {
+	subnet := netip.MustParsePrefix("192.168.1.0/24")
+
+	for _, tt := range []struct {
+		name   string
+		subnet netip.Prefix
+		ip     string
+	}{
+		{name: "no_subnet", ip: "192.168.1.10"},
+		{name: "ipv4", subnet: subnet, ip: "192.168.1.10"},
+		{name: "ipv4_mapped", subnet: subnet, ip: "::ffff:192.168.1.10"},
+	} {
+		b.Run(tt.name, func(b *testing.B) {
+			req := httptest.NewRequest(http.MethodPost, "/updates/", nil)
+			req.Header.Set(realip.Header, tt.ip)
+
+			benchServe(b, WithTrustedSubnet(tt.subnet)(drainAndReply), req, []byte(benchBody))
+		})
+	}
 }
 
 // Вся цепочка в том порядке, как на сервере, на запросе агента.

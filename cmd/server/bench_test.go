@@ -138,7 +138,7 @@ func BenchmarkRouter(b *testing.B) {
 			if err := json.Unmarshal(batch, &seed); err != nil {
 				b.Fatal(err)
 			}
-			_ = repo.SaveBatch(ctx, seed)
+			_ = repo.SaveBatch(ctx, "", seed)
 
 			subject := audit.NewSubject(l)
 			defer subject.Close()

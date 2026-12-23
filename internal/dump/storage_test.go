@@ -52,6 +52,29 @@ func TestAttachSyncWritesDumpOnUpdate(t *testing.T) {
 	}
 }
 
+// В синхронном режиме идентификатор пакета попадает на диск вместе с его
+// приращениями. Если сервер упадёт, не успев ответить агенту, после перезапуска
+// он узнает повтор. Последнего дампа из Close здесь нет, как и при падении.
+func TestAttachSyncRecognizesRepeatedBatchAfterCrash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics-db.json")
+
+	crashed, _ := attach(t, Config{Path: path})
+	if err := crashed.SaveBatch(t.Context(), "first", batch(3)); err != nil {
+		t.Fatalf("SaveBatch() error = %v", err)
+	}
+
+	restarted, repo := attach(t, Config{Path: path, Restore: true})
+	for _, id := range []string{"first", "second"} {
+		if err := restarted.SaveBatch(t.Context(), id, batch(3)); err != nil {
+			t.Fatalf("SaveBatch(%q) error = %v", id, err)
+		}
+	}
+
+	if v, _, _ := repo.GetCounter(t.Context(), "PollCount"); v != 6 {
+		t.Errorf("counter PollCount = %d, want 6", v)
+	}
+}
+
 // Обновления идут мимо обёртки: в асинхронном режиме их на диск относит
 // фоновая запись по тикам.
 func TestAttachAsyncWritesDumpPeriodically(t *testing.T) {
@@ -97,6 +120,49 @@ func TestAttachCloseWritesFinalDump(t *testing.T) {
 	_, restored := attach(t, Config{Path: path, Restore: true})
 	if v, ok, _ := restored.GetGauge(t.Context(), "Alloc"); !ok || v != 7 {
 		t.Errorf("gauge Alloc = %v, %v; want 7, true", v, ok)
+	}
+}
+
+// Close останавливает фоновую запись, даже если контекст ещё жив: после
+// последнего дампа файл никто не трогает, и временных файлов рядом нет.
+func TestAttachCloseStopsBackgroundSaving(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metrics-db.json")
+
+	repo := repository.NewMemStorage()
+	storage, closer := Attach(t.Context(), repo, Config{Path: path, Interval: time.Millisecond},
+		slog.New(slog.DiscardHandler))
+
+	if err := storage.SaveGauge(t.Context(), "Alloc", 1); err != nil {
+		t.Fatalf("SaveGauge() error = %v", err)
+	}
+
+	if err := closer.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if err := storage.SaveGauge(t.Context(), "Alloc", 2); err != nil {
+		t.Fatalf("SaveGauge() error = %v", err)
+	}
+
+	// Десятки тиков: живая фоновая запись успела бы сохранить новое значение.
+	time.Sleep(50 * time.Millisecond)
+
+	_, restored := attach(t, Config{Path: path, Restore: true})
+	if v, ok, _ := restored.GetGauge(t.Context(), "Alloc"); !ok || v != 1 {
+		t.Errorf("gauge Alloc = %v, %v; want 1, true: the dump changed after Close", v, ok)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 1 {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("dump directory has %v, want only %s", names, filepath.Base(path))
 	}
 }
 

@@ -91,8 +91,8 @@ func TestCollectorPollCount(t *testing.T) {
 		t.Fatalf("PollSystem: %v", err)
 	}
 
-	if _, delta := c.Take(); delta != polls {
-		t.Errorf("PollCount after %d polls = %d, want %d", polls, delta, polls)
+	if _, got := c.Take(); got != (Polls{Count: polls}) {
+		t.Errorf("Take() after %d polls = %+v, want a new increment of %d", polls, got, polls)
 	}
 }
 
@@ -102,21 +102,50 @@ func TestCollectorTakeResetsPollCount(t *testing.T) {
 	c.PollRuntime()
 	c.Take()
 
-	if _, delta := c.Take(); delta != 0 {
-		t.Errorf("PollCount after Take = %d, want 0", delta)
+	if _, got := c.Take(); got != (Polls{}) {
+		t.Errorf("Take() after Take() = %+v, want nothing", got)
 	}
 }
 
-func TestCollectorAddPollCountReturnsDelta(t *testing.T) {
+// Приращение, которое так и не отправляли, складывается с новыми опросами: сервер
+// о нём не знает.
+func TestCollectorReturnMergesUnsentPolls(t *testing.T) {
 	c := NewCollector()
 	c.PollRuntime()
 
-	_, delta := c.Take()
-	c.AddPollCount(delta)
+	_, polls := c.Take()
+	c.Return(polls)
 	c.PollRuntime()
 
-	if _, got := c.Take(); got != delta+1 {
-		t.Errorf("PollCount = %d, want %d", got, delta+1)
+	if _, got := c.Take(); got != (Polls{Count: 2}) {
+		t.Errorf("Take() = %+v, want 2 polls without a batch id", got)
+	}
+}
+
+// Отправленные приращения возвращаются такими же, каждое со своим
+// идентификатором, и уходят раньше новых опросов.
+func TestCollectorReturnKeepsSentPollsApart(t *testing.T) {
+	c := NewCollector()
+
+	first := Polls{Count: 2, BatchID: "first"}
+	second := Polls{Count: 3, BatchID: "second"}
+
+	c.Return(first)
+	c.Return(second)
+	c.PollRuntime()
+
+	if got := c.Undelivered(); got != 6 {
+		t.Errorf("Undelivered() = %d, want 6", got)
+	}
+
+	for _, want := range []Polls{first, second, {Count: 1}, {}} {
+		if _, got := c.Take(); got != want {
+			t.Errorf("Take() = %+v, want %+v", got, want)
+		}
+	}
+
+	if got := c.Undelivered(); got != 0 {
+		t.Errorf("Undelivered() = %d after everything was taken, want 0", got)
 	}
 }
 

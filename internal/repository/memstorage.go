@@ -9,7 +9,9 @@ package repository
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
@@ -21,6 +23,7 @@ type MemStorage struct {
 	mu       sync.Mutex
 	gauges   map[string]float64
 	counters map[string]int64
+	batches  appliedBatches
 }
 
 // NewMemStorage возвращает пустое хранилище.
@@ -61,13 +64,27 @@ func (s *MemStorage) SetCounter(_ context.Context, name string, value int64) err
 // SaveBatch применяет весь пакет метрик под одной блокировкой: параллельные
 // запросы видят хранилище либо до пакета, либо после него целиком.
 //
+// Идентификатор пакета id хранилище помнит час (см. пакет batchid). Если пакет с
+// таким идентификатором уже сохранён, приращения из нового не прибавляются, а
+// gauge записываются как обычно. Пустой id — пакет без идентификатора, и
+// приращения из него прибавляются всегда.
+//
 // Повторяющиеся имена внутри пакета обрабатываются так же, как отдельные
 // запросы: у gauge остаётся последнее значение, приращения counter
 // складываются. Метрики без значения и неизвестных типов пропускаются:
 // проверять пакет — забота хендлера.
-func (s *MemStorage) SaveBatch(_ context.Context, metrics []model.Metrics) error {
+func (s *MemStorage) SaveBatch(_ context.Context, id string, metrics []model.Metrics) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	repeated := false
+
+	if id != "" {
+		now := time.Now()
+
+		repeated = !s.batches.add(id, now)
+		s.batches.expire(now)
+	}
 
 	for _, m := range metrics {
 		switch m.MType {
@@ -76,7 +93,7 @@ func (s *MemStorage) SaveBatch(_ context.Context, metrics []model.Metrics) error
 				s.gauges[m.ID] = *m.Value
 			}
 		case model.Counter:
-			if m.Delta != nil {
+			if m.Delta != nil && !repeated {
 				s.counters[m.ID] += *m.Delta
 			}
 		}
@@ -115,4 +132,40 @@ func (s *MemStorage) Counters(_ context.Context) (map[string]int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return maps.Clone(s.counters), nil
+}
+
+// Snapshot возвращает копию всего хранилища, снятую под одной блокировкой.
+// Приращения пакета и его идентификатор попадают в неё только вместе: иначе
+// после восстановления из дампа повтор пакета прибавился бы второй раз или не
+// прибавился бы вовсе.
+func (s *MemStorage) Snapshot(_ context.Context) (model.Snapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.batches.expire(time.Now())
+
+	return model.Snapshot{
+		Gauges:   maps.Clone(s.gauges),
+		Counters: maps.Clone(s.counters),
+		Batches:  slices.Clone(s.batches.queue),
+	}, nil
+}
+
+// RestoreBatch запоминает идентификатор пакета, приращения которого уже вошли в
+// счётчики. Нужен при восстановлении из дампа, пакеты передаются от старых к
+// новым.
+func (s *MemStorage) RestoreBatch(_ context.Context, batch model.AppliedBatch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Время в дампе может оказаться в будущем, если часы с тех пор перевели
+	// назад. Тогда идентификатор и все, что за ним в очереди, не устарели бы
+	// вовремя.
+	if now := time.Now(); batch.AppliedAt.After(now) {
+		batch.AppliedAt = now
+	}
+
+	s.batches.add(batch.ID, batch.AppliedAt)
+
+	return nil
 }

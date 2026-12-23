@@ -68,6 +68,39 @@ func TestNewEventIPAddress(t *testing.T) {
 	}
 }
 
+// По gRPC адрес клиента берётся не из http.Request, а из peer.Peer.Addr — в
+// том же виде host:port.
+func TestNewEventFrom(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		want       string
+	}{
+		{"ipv4", "192.168.0.42:5555", "192.168.0.42"},
+		{"ipv6", "[2001:db8::1]:5555", "2001:db8::1"},
+		{"address without port", "bufconn", "bufconn"},
+		{"no address", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := time.Now().Unix()
+			event := NewEventFrom(tt.remoteAddr, "Alloc", "Frees")
+			after := time.Now().Unix()
+
+			if event.IPAddress != tt.want {
+				t.Errorf("ip_address = %q, want %q", event.IPAddress, tt.want)
+			}
+			if !slices.Equal(event.Metrics, []string{"Alloc", "Frees"}) {
+				t.Errorf("metrics = %v, want [Alloc Frees]", event.Metrics)
+			}
+			if event.TS < before || event.TS > after {
+				t.Errorf("ts = %d, want between %d and %d", event.TS, before, after)
+			}
+		})
+	}
+}
+
 // Заголовки клиент подставляет сам: подделать через них адрес в аудите нельзя.
 func TestNewEventIgnoresForwardedHeaders(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/updates/", nil)

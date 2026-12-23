@@ -22,21 +22,30 @@ type Event struct {
 	IPAddress string `json:"ip_address"`
 }
 
-// NewEvent формирует событие о метриках, принятых в запросе r.
+// NewEvent формирует событие о метриках, принятых в HTTP-запросе r.
+//
+// Адрес берётся из соединения, а не из X-Forwarded-For и подобных заголовков:
+// их клиент подставляет сам, и запись аудита ничего бы не значила.
 func NewEvent(r *http.Request, metrics ...string) Event {
+	return NewEventFrom(r.RemoteAddr, metrics...)
+}
+
+// NewEventFrom формирует событие о метриках, принятых от клиента с адресом
+// remoteAddr. Это адрес соединения вида host:port, как у
+// http.Request.RemoteAddr или peer.Peer.Addr в gRPC; в событие он попадает
+// без порта. Адрес, от которого порт не отделяется, записывается как есть.
+func NewEventFrom(remoteAddr string, metrics ...string) Event {
 	return Event{
 		TS:        time.Now().Unix(),
 		Metrics:   metrics,
-		IPAddress: remoteIP(r),
+		IPAddress: hostOf(remoteAddr),
 	}
 }
 
-// remoteIP берёт адрес из соединения, а не из X-Forwarded-For и подобных
-// заголовков: их клиент подставляет сам, и запись аудита ничего бы не значила.
-func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+func hostOf(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return r.RemoteAddr
+		return addr
 	}
 
 	return host

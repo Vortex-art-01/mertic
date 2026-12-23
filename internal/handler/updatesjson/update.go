@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Vortex-art-01/mertic/internal/audit"
+	"github.com/Vortex-art-01/mertic/internal/batchid"
 	"github.com/Vortex-art-01/mertic/internal/httpbody"
 	"github.com/Vortex-art-01/mertic/internal/model"
 )
@@ -48,10 +49,12 @@ func putBatch(batch *[]model.Metrics) {
 }
 
 // MetricsStorage сохраняет весь пакет разом: и хранилище в памяти, и база
-// применяют его целиком, поэтому частично принятых пакетов не бывает. Слайс после
-// возврата из SaveBatch использовать нельзя: он вернётся в пул.
+// применяют его целиком, поэтому частично принятых пакетов не бывает. Если пакет
+// с идентификатором id уже сохранён, приращения счётчиков из нового не
+// прибавляются; пустой id — идентификатора у пакета нет. Слайс после возврата из
+// SaveBatch использовать нельзя: он вернётся в пул.
 type MetricsStorage interface {
-	SaveBatch(ctx context.Context, metrics []model.Metrics) error
+	SaveBatch(ctx context.Context, id string, metrics []model.Metrics) error
 }
 
 // Auditor узнаёт о принятых метриках; кому он передаст событие, хендлеру неважно.
@@ -98,10 +101,15 @@ func validate(m model.Metrics) (int, string) {
 // [MetricsStorage.SaveBatch], поэтому принимается либо весь, либо никак. Пустой
 // массив — не ошибка: хендлер ответит 200, ничего не записав.
 //
+// В заголовке [batchid.Header] клиент может передать идентификатор пакета. С ним
+// отправку можно безопасно повторить, если ответ не дошёл: на повтор хендлер
+// тоже ответит 200, но приращения счётчиков второй раз не прибавятся. Без
+// идентификатора повтор не отличить от нового пакета.
+//
 // Ответы:
-//   - 200 с телом {"status":"ok"} — пакет сохранён;
-//   - 400 — тело не JSON-массив или в пакете есть метрика неизвестного типа
-//     либо без значения;
+//   - 200 с телом {"status":"ok"} — пакет сохранён, сейчас или раньше;
+//   - 400 — тело не JSON-массив, в пакете есть метрика неизвестного типа либо
+//     без значения или идентификатор пакета негоден (см. [batchid.Parse]);
 //   - 404 — в пакете есть метрика с пустым именем;
 //   - 413 — тело больше предела, который ставит middleware.WithBodyLimit;
 //   - 500 — сбой хранилища, подробности уходят в лог l.
@@ -110,6 +118,12 @@ func validate(m model.Metrics) (int, string) {
 // если аудит включён.
 func New(storage MetricsStorage, auditor Auditor, l *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := batchid.Parse(r.Header.Values(batchid.Header))
+		if err != nil {
+			reject(l, w, http.StatusBadRequest, err.Error())
+			return
+		}
+
 		batch := batches.Get().(*[]model.Metrics)
 		defer putBatch(batch)
 
@@ -134,7 +148,7 @@ func New(storage MetricsStorage, auditor Auditor, l *slog.Logger) http.HandlerFu
 
 		// Пустой пакет — не ошибка, но и хранилище тревожить незачем.
 		if len(metrics) > 0 {
-			if err := storage.SaveBatch(r.Context(), metrics); err != nil {
+			if err := storage.SaveBatch(r.Context(), id, metrics); err != nil {
 				l.Error("batch update failed",
 					slog.Int("count", len(metrics)), slog.Any("error", err))
 				http.Error(w, http.StatusText(http.StatusInternalServerError),

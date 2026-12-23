@@ -3,18 +3,23 @@ package middleware_test
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
+	"crypto/rsa"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/Vortex-art-01/mertic/internal/crypto"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/httpbody"
 	"github.com/Vortex-art-01/mertic/internal/middleware"
+	"github.com/Vortex-art-01/mertic/internal/realip"
 )
 
 // Тело больше предела хендлер дочитать не может: чтение обрывается ошибкой
@@ -137,4 +142,88 @@ func ExampleWithHash() {
 	// signed: 200, response signed: true
 	// unsigned: 200, response signed: true
 	// wrong key: 400, response signed: false
+}
+
+// Клиент шифрует тело открытым ключом сервера и помечает запрос заголовком
+// Content-Encryption, а хендлер за мидлварью получает тело уже расшифрованным.
+// Запрос без заголовка проходит как есть, а зашифрованный чужим ключом
+// отклоняется.
+func ExampleWithDecrypt() {
+	serverKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	router := chi.NewRouter()
+	router.Use(middleware.WithBodyLimit(1 << 20))
+	router.Use(middleware.WithDecrypt(serverKey))
+	router.Post("/echo", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(w, r.Body) // уже расшифрованное тело
+	})
+
+	body := []byte(`[{"id":"Alloc","type":"gauge","value":1024}]`)
+
+	for _, request := range []struct {
+		name string
+		key  *rsa.PublicKey
+	}{
+		{name: "encrypted", key: &serverKey.PublicKey},
+		{name: "plain", key: nil},
+		{name: "wrong key", key: &otherKey.PublicKey},
+	} {
+		payload := body
+		if request.key != nil {
+			if payload, err = crypto.Encrypt(request.key, body); err != nil {
+				log.Fatal(err)
+			}
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/echo", bytes.NewReader(payload))
+		if request.key != nil {
+			req.Header.Set(crypto.Header, crypto.Scheme)
+		}
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		fmt.Printf("%s: %d %s\n", request.name, rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+
+	// Output:
+	// encrypted: 200 [{"id":"Alloc","type":"gauge","value":1024}]
+	// plain: 200 [{"id":"Alloc","type":"gauge","value":1024}]
+	// wrong key: 400 failed to decrypt request body
+}
+
+// Агент сообщает свой адрес в заголовке X-Real-IP, а сервер принимает метрики
+// только от агентов из доверенной подсети. Запрос с адресом вне подсети или
+// без заголовка отклоняется с кодом 403.
+func ExampleWithTrustedSubnet() {
+	router := chi.NewRouter()
+	router.Use(middleware.WithTrustedSubnet(netip.MustParsePrefix("192.168.1.0/24")))
+	router.Post("/updates/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "accepted")
+	})
+
+	for _, ip := range []string{"192.168.1.10", "10.0.0.7", ""} {
+		req := httptest.NewRequest(http.MethodPost, "/updates/", nil)
+		if ip != "" {
+			req.Header.Set(realip.Header, ip)
+		}
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+
+		fmt.Printf("%q: %d %s\n", ip, rec.Code, strings.TrimSpace(rec.Body.String()))
+	}
+
+	// Output:
+	// "192.168.1.10": 200 accepted
+	// "10.0.0.7": 403 agent is not in the trusted subnet
+	// "": 403 missing or invalid X-Real-IP header
 }
