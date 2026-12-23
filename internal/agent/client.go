@@ -14,7 +14,6 @@ import (
 	"github.com/Vortex-art-01/mertic/internal/gzippool"
 	"github.com/Vortex-art-01/mertic/internal/hash"
 	"github.com/Vortex-art-01/mertic/internal/model"
-	"github.com/Vortex-art-01/mertic/internal/realip"
 	"github.com/Vortex-art-01/mertic/internal/retry"
 )
 
@@ -22,11 +21,10 @@ import (
 // задан открытый ключ сервера, шифрует сжатое тело и помечает запрос
 // заголовком [crypto.Header] (как именно шифруется тело, описано в пакете
 // crypto). Если задан ключ подписи, клиент передаёт в заголовке HashSHA256
-// подпись HMAC-SHA256 от исходного, несжатого тела. В заголовке
-// [realip.Header] клиент передаёт IP-адрес хоста, с которого ходит на сервер:
-// по нему сервер проверяет доверенную подсеть. Отправку, которая не дошла до
-// сервера или получила в ответ 429 или 5xx, клиент повторяет с паузами 1s, 3s,
-// 5s.
+// подпись HMAC-SHA256 от исходного, несжатого тела. В заголовке X-Real-IP
+// клиент передаёт IP-адрес, с которого уходит запрос: по нему сервер проверяет
+// доверенную подсеть. Отправку, которая не дошла до сервера или получила в
+// ответ 429 или 5xx, клиент повторяет с паузами 1s, 3s, 5s.
 type Client struct {
 	baseURL    string
 	key        string
@@ -43,7 +41,7 @@ func NewClient(baseURL, key string, publicKey *rsa.PublicKey) *Client {
 		baseURL:    baseURL,
 		key:        key,
 		publicKey:  publicKey,
-		httpClient: &http.Client{},
+		httpClient: &http.Client{Transport: realIPTransport{base: http.DefaultTransport}},
 		delays:     retry.DefaultDelays(),
 	}
 }
@@ -119,19 +117,8 @@ func (c *Client) do(ctx context.Context, path string, body []byte, sign string) 
 		return fmt.Errorf("build request to %s: %w", url, err)
 	}
 
-	// Адрес определяется заново на каждую попытку: у хоста он может смениться
-	// (DHCP, VPN), а имя сервера, которое не резолвилось в прошлый раз, может
-	// разрешиться в этот. Если адрес не определился, до сервера нет маршрута и
-	// запрос всё равно не дойдёт. Это ошибка транспорта, и отправку стоит
-	// повторить.
-	ip, err := realip.Outbound(ctx, req.URL.Hostname())
-	if err != nil {
-		return &TransportError{URL: url, Err: fmt.Errorf("detect agent IP: %w", err)}
-	}
-
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Content-Encoding", "gzip")
-	req.Header.Set(realip.Header, ip.String())
 
 	if c.publicKey != nil {
 		req.Header.Set(crypto.Header, crypto.Scheme)

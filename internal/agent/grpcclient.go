@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -12,12 +11,10 @@ import (
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/Vortex-art-01/mertic/internal/model"
 	pb "github.com/Vortex-art-01/mertic/internal/proto"
-	"github.com/Vortex-art-01/mertic/internal/realip"
 	"github.com/Vortex-art-01/mertic/internal/retry"
 )
 
@@ -39,11 +36,11 @@ var connectParams = grpc.ConnectParams{
 }
 
 // GRPCClient отправляет метрики на сервер по gRPC: вызывает метод
-// UpdateMetrics сервиса Metrics из api/metrics.proto. В метаданных
-// [realip.MetadataKey] клиент передаёт IP-адрес хоста, с которого ходит на
-// сервер: по нему сервер проверяет доверенную подсеть. Отправку, которая не
-// дошла до сервера или получила в ответ временную ошибку, клиент повторяет с
-// паузами 1s, 3s, 5s — как и [Client].
+// UpdateMetrics сервиса Metrics из api/metrics.proto. В метаданных x-real-ip
+// клиент передаёт IP-адрес, с которого уходит вызов: по нему сервер проверяет
+// доверенную подсеть. Отправку, которая не дошла до сервера или получила в
+// ответ временную ошибку, клиент повторяет с паузами 1s, 3s, 5s — как и
+// [Client].
 //
 // Подписи и шифрования, как у [Client], у него нет. Пакет он не сжимает:
 // protobuf и так компактен, а компрессор gzip занимает сотни килобайт памяти,
@@ -53,8 +50,6 @@ var connectParams = grpc.ConnectParams{
 // а закрывает его [GRPCClient.Close]. Отправлять пакеты можно из нескольких
 // горутин одновременно.
 type GRPCClient struct {
-	addr   string
-	host   string
 	conn   *grpc.ClientConn
 	client pb.MetricsClient
 	delays []time.Duration
@@ -67,8 +62,7 @@ var _ MetricsSender = (*GRPCClient)(nil)
 // первой отправке, так что сервер к этому моменту может быть ещё не запущен.
 // Ошибку NewGRPCClient возвращает, только если addr — не host:port.
 func NewGRPCClient(addr string) (*GRPCClient, error) {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
+	if _, _, err := net.SplitHostPort(addr); err != nil {
 		return nil, fmt.Errorf("gRPC server address %q: %w", addr, err)
 	}
 
@@ -76,6 +70,7 @@ func NewGRPCClient(addr string) (*GRPCClient, error) {
 	// или passthrough за схему и разбирал адрес по её правилам.
 	conn, err := grpc.NewClient("dns:///"+addr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithPerRPCCredentials(realIPCredentials{}),
 		grpc.WithConnectParams(connectParams),
 	)
 	if err != nil {
@@ -83,8 +78,6 @@ func NewGRPCClient(addr string) (*GRPCClient, error) {
 	}
 
 	return &GRPCClient{
-		addr:   addr,
-		host:   host,
 		conn:   conn,
 		client: pb.NewMetricsClient(conn),
 		delays: retry.DefaultDelays(),
@@ -99,9 +92,8 @@ func NewGRPCClient(addr string) (*GRPCClient, error) {
 // значением NaN или ±Inf сервер не примет, как не передаст его и JSON. Такой
 // пакет SendBatch не отправляет и сразу возвращает ошибку.
 //
-// Если сервер так и не принял пакет, ошибка содержит статус gRPC — достать его
-// можно через status.FromError или status.Code, — либо [*TransportError], если
-// не удалось определить адрес агента.
+// Если сервер так и не принял пакет, ошибка содержит статус gRPC: достать его
+// можно через status.FromError или status.Code.
 func (c *GRPCClient) SendBatch(ctx context.Context, metrics []model.Metrics) error {
 	if len(metrics) == 0 {
 		return nil
@@ -113,7 +105,8 @@ func (c *GRPCClient) SendBatch(ctx context.Context, metrics []model.Metrics) err
 	}
 
 	err = retry.DoWith(ctx, c.delays, retriableRPC, func() error {
-		return c.send(ctx, req)
+		_, callErr := c.client.UpdateMetrics(ctx, req)
+		return callErr
 	})
 	if err != nil {
 		return fmt.Errorf("send batch of %d: %w", len(metrics), err)
@@ -127,21 +120,6 @@ func (c *GRPCClient) SendBatch(ctx context.Context, metrics []model.Metrics) err
 // не повторяет её.
 func (c *GRPCClient) Close() error {
 	return c.conn.Close()
-}
-
-func (c *GRPCClient) send(ctx context.Context, req *pb.UpdateMetricsRequest) error {
-	// Адрес определяется заново на каждую попытку — по тем же причинам, что и
-	// у Client: у хоста он мог смениться, а имя сервера — начать резолвиться.
-	ip, err := realip.Outbound(ctx, c.host)
-	if err != nil {
-		return &TransportError{URL: c.addr, Err: fmt.Errorf("detect agent IP: %w", err)}
-	}
-
-	ctx = metadata.AppendToOutgoingContext(ctx, realip.MetadataKey, ip.String())
-
-	_, err = c.client.UpdateMetrics(ctx, req)
-
-	return err
 }
 
 // toProto переводит пакет в запрос UpdateMetrics.
@@ -188,10 +166,6 @@ func toProto(metrics []model.Metrics) (*pb.UpdateMetricsRequest, error) {
 // и ResourceExhausted: в отличие от ответа 429 у HTTP, им gRPC отвечает и на
 // слишком большой пакет, а повтор его не уменьшит.
 func retriableRPC(err error) bool {
-	if _, ok := errors.AsType[*TransportError](err); ok {
-		return true
-	}
-
 	s, ok := status.FromError(err)
 	if !ok {
 		// Ошибка без кода gRPC — наша собственная, и повтор её не исправит.
